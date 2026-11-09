@@ -7,7 +7,8 @@ use crate::num_traits::NegInfinity;
 use crate::num_traits::{Exp, Sigmoid, Sqrt};
 use crate::operators::expert::expert_routing::{compact_moe_enabled, ExpertRouting};
 use crate::operators::expert::{
-    ExpertMatMulDown, ExpertMatMulSilu, ExpertMergeAdd, SharedExpertMLP, SharedExpertMergeAdd,
+    ExpertMatMulDown, ExpertMatMulSilu, ExpertMergeAdd, SharedExpertDown, SharedExpertGateUp,
+    SharedExpertMergeAdd,
 };
 use crate::operators::operator::Operator;
 use crate::operators::routing::{ExpertSoftmaxNorm, ExpertTopkNorm, MatMulSigmoid, TopKSoftmax};
@@ -153,9 +154,9 @@ where
     }
 }
 
-// Unified shared+routed MoE-FFN path: a single fused MLP operator (gate/up + SiLU + down)
+// Unified shared+routed MoE-FFN path: two operators (gate/up+SiLU then down)
 // followed by the shared merge-add. `shared_intermediate_size == 0` degenerates to routed-only.
-// 统一 shared+routed MoE-FFN 路径：单个融合 MLP 算子（gate/up + SiLU + down）后接 shared
+// 统一 shared+routed MoE-FFN 路径：两算子（gate/up+SiLU 再 down）后接 shared
 // merge-add。`shared_intermediate_size == 0` 退化为 routed-only。
 impl<T> Tensor<T>
 where
@@ -172,9 +173,8 @@ where
         + GlobalMemPool
         + GlobalOperatorQueue,
 {
-    /// Fused gate/up + SiLU + down for shared + routed experts in one operator.
-    /// Returns routed `[token, K, H]` and shared `[token, H]`; the intermediate nonlin
-    /// never materializes (on-chip scratch only). When `shared_inter == 0` the shared
+    /// Split gate/up+SiLU and down into two operators, connected by compact nonlin buffers.
+    /// Returns routed `[token, K, H]` and shared `[token, H]`. When `shared_inter == 0` the shared
     /// weights are `None` (null pointers, never read) and Phase A is skipped → routed-only.
     #[allow(clippy::too_many_arguments)]
     pub fn experts_mlp_fused(
@@ -202,19 +202,56 @@ where
         let routed_tensor = Self::output_tensor(routed_shape, &routed_scope_name);
         let shared_tensor = Self::output_tensor(shared_shape, &shared_scope_name);
 
+        // Allocate intermediate nonlin buffers (compact layout for routed).
+        let routed_nonlin_cap = routing.total_route_capacity();
+        let routed_nonlin = Self::from_mem_pool(
+            vec![routed_nonlin_cap, inter],
+            format!("{routed_scope_name}.nonlin"),
+        );
+        let shared_nonlin = if shared_inter > 0 {
+            Self::from_mem_pool(
+                vec![token_count, shared_inter],
+                format!("{shared_scope_name}.nonlin"),
+            )
+        } else {
+            // Dummy 1-element tensor for routed-only (never read).
+            Self::from_mem_pool(vec![1], format!("{shared_scope_name}.nonlin_dummy"))
+        };
+
         let null_ptr: *const T = std::ptr::null();
-        let operator = Operator::SharedExpertMLP(unsafe {
-            SharedExpertMLP::new(
+
+        // Enqueue SharedExpertGateUp.
+        let gate_up_op = Operator::SharedExpertGateUp(unsafe {
+            SharedExpertGateUp::new(
                 self.data,
                 gate_weights.data,
                 up_weights.data,
-                down_weights.data,
                 shared_gate_weights
                     .map(|t| t.data as *const T)
                     .unwrap_or(null_ptr),
                 shared_up_weights
                     .map(|t| t.data as *const T)
                     .unwrap_or(null_ptr),
+                routing,
+                routed_nonlin.data,
+                shared_nonlin.data,
+                token_count,
+                inter,
+                shared_inter,
+                hidden_size,
+                num_experts,
+                num_experts_per_tok,
+                decode_only_flag,
+            )
+        });
+        Self::enqueue(gate_up_op);
+
+        // Enqueue SharedExpertDown.
+        let down_op = Operator::SharedExpertDown(unsafe {
+            SharedExpertDown::new(
+                routed_nonlin.data,
+                shared_nonlin.data,
+                down_weights.data,
                 shared_down_weights
                     .map(|t| t.data as *const T)
                     .unwrap_or(null_ptr),
@@ -230,10 +267,8 @@ where
                 decode_only_flag,
             )
         });
+        Self::enqueue(down_op);
 
-        // Weights are read in place at run time (no packing), so keep them resident.
-        // 权重在 run 时就地读取（不打包），因此保持常驻，不 pool.remove。
-        Self::enqueue(operator);
         (routed_tensor, shared_tensor)
     }
 

@@ -17,7 +17,8 @@ use crate::operators::linear::{GatedAttention, MatMul, MatMul3, MatMulAdd};
 // use super::mul::matmul_silu_mul_matmul::MatMulSilu;
 use crate::operators::attention::linear_attention::FusedGatedDeltaRule;
 use crate::operators::expert::{
-    ExpertMatMulDown, ExpertMatMulSilu, ExpertMergeAdd, SharedExpertMLP, SharedExpertMergeAdd,
+    ExpertMatMulDown, ExpertMatMulSilu, ExpertMergeAdd, SharedExpertDown, SharedExpertGateUp,
+    SharedExpertMergeAdd,
 };
 use crate::operators::movement::HeadLookup;
 use crate::operators::movement::LiftVector;
@@ -47,7 +48,8 @@ pub enum Operator<T>
     ExpertMergeAdd(ExpertMergeAdd<T>),
     FusedGatedDeltaRule(FusedGatedDeltaRule<T>),
     SharedExpertMergeAdd(SharedExpertMergeAdd<T>),
-    SharedExpertMLP(SharedExpertMLP<T>),
+    SharedExpertGateUp(SharedExpertGateUp<T>),
+    SharedExpertDown(SharedExpertDown<T>),
     MatMulSigmoid(MatMulSigmoid<T>),
     ExpertSoftmaxNorm(ExpertSoftmaxNorm<T>),
     ExpertTopkNorm(ExpertTopkNorm<T>),
@@ -155,7 +157,17 @@ where
                     thread_id,
                 );
             }
-            Self::SharedExpertMLP(operator) => {
+            Self::SharedExpertGateUp(operator) => {
+                operator.run(
+                    prefill_size,
+                    decode_size,
+                    total_size,
+                    lift_size,
+                    cpu_num,
+                    thread_id,
+                );
+            }
+            Self::SharedExpertDown(operator) => {
                 operator.run(
                     prefill_size,
                     decode_size,
@@ -309,7 +321,8 @@ where
             Self::ExpertMergeAdd(_) => "ExpertMergeAdd",
             Self::FusedGatedDeltaRule(_) => "FusedGatedDeltaRule",
             Self::SharedExpertMergeAdd(_) => "SharedExpertMergeAdd",
-            Self::SharedExpertMLP(_) => "SharedExpertMLP",
+            Self::SharedExpertGateUp(_) => "SharedExpertGateUp",
+            Self::SharedExpertDown(_) => "SharedExpertDown",
             Self::MatMulSigmoid(_) => "MatMulSigmoid",
             Self::ExpertSoftmaxNorm(_) => "ExpertSoftmaxNorm",
             Self::ExpertTopkNorm(_) => "ExpertTopkNorm",

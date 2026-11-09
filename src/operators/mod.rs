@@ -26,11 +26,13 @@ pub mod expert {
     }
 
     pub mod shared_expert {
+        pub mod shared_expert_down;
+        pub mod shared_expert_gate_up;
         pub mod shared_expert_merge_add;
-        pub mod shared_expert_mlp;
 
+        pub use shared_expert_down::SharedExpertDown;
+        pub use shared_expert_gate_up::SharedExpertGateUp;
         pub use shared_expert_merge_add::SharedExpertMergeAdd;
-        pub use shared_expert_mlp::SharedExpertMLP;
     }
 
     pub mod expert_routing;
@@ -38,7 +40,8 @@ pub mod expert {
     pub mod expert_topk_norm;
 
     pub use expert_softmax_norm::ExpertSoftmaxNorm;
-    pub use shared_expert::SharedExpertMLP;
+    pub use shared_expert::SharedExpertDown;
+    pub use shared_expert::SharedExpertGateUp;
     pub use shared_expert::SharedExpertMergeAdd;
     pub use sparse_expert::ExpertMatMulDown;
     pub use sparse_expert::ExpertMatMulSilu;
