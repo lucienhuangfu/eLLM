@@ -1,4 +1,4 @@
-// === operators/expert/sparse_expert/expert_matmul_silu_mul_matmul.rs ===
+// === operators/expert/sparse_expert/expert_gate_up.rs ===
 #![allow(non_snake_case)]
 
 use std::f16;
@@ -32,7 +32,7 @@ use std::arch::x86_64::{
 
 /// Micro-kernel interface of the sparse experts gate/up projection fused with SiLU.
 /// sparse expert gate/up 投影（融合 SiLU）的微内核接口。
-pub trait ExpertsSiluTrait<T> {
+pub trait ExpertsGateUpTrait<T> {
     fn compute1(
         &self,
         a_tile: *const T,
@@ -82,7 +82,7 @@ pub trait ExpertsSiluTrait<T> {
 }
 
 #[derive(Clone)]
-pub struct ExpertMatMulSilu<T> {
+pub struct ExpertGateUp<T> {
     pub input_ptr: ConstPtr<T>, // Input hidden states: [B,H]. 输入 hidden states。
 
     // Gate/up weights are expected in NT layout: [E][I x H], row stride = H.
@@ -138,7 +138,7 @@ pub struct ExpertMatMulSilu<T> {
     _marker: PhantomData<T>,
 }
 
-impl<T> ExpertMatMulSilu<T>
+impl<T> ExpertGateUp<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default,
 {
@@ -621,7 +621,7 @@ where
 /* -------------------- ExpertSiluTrait default implementation -------------------- */
 /* -------------------- ExpertSiluTrait 默认实现 -------------------- */
 
-impl<T> ExpertsSiluTrait<T> for ExpertMatMulSilu<T>
+impl<T> ExpertsGateUpTrait<T> for ExpertGateUp<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default,
 {
@@ -736,7 +736,7 @@ where
 /* -------------------- f16 specialization: AVX-512 FP16 -------------------- */
 /* -------------------- f16 特化实现：AVX-512 FP16 -------------------- */
 
-impl ExpertsSiluTrait<f16> for ExpertMatMulSilu<f16> {
+impl ExpertsGateUpTrait<f16> for ExpertGateUp<f16> {
     fn compute1(
         &self,
         a_tile: *const f16,
@@ -1084,7 +1084,7 @@ mod tests {
         out
     }
 
-    fn run_all_threads(runner: &ExpertMatMulSilu<f16>, batch: usize, cpu_num: usize) {
+    fn run_all_threads(runner: &ExpertGateUp<f16>, batch: usize, cpu_num: usize) {
         for tid in 0..cpu_num {
             runner.run(batch, 0, batch, batch, cpu_num, tid);
         }
@@ -1092,7 +1092,7 @@ mod tests {
 
     #[test]
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_experts_silu_single_expert_basic() {
+    fn test_gate_up_single_expert_basic() {
         const B: usize = 6;
         const H: usize = 64;
         const I: usize = 64;
@@ -1136,7 +1136,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            ExpertMatMulSilu::<f16>::new(
+            ExpertGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1178,7 +1178,7 @@ mod tests {
 
     #[test]
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_experts_silu_multi_expert_sparse_routing() {
+    fn test_gate_up_multi_expert_sparse_routing() {
         const B: usize = 12;
         const H: usize = 64;
         const I: usize = 96;
@@ -1227,7 +1227,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            ExpertMatMulSilu::<f16>::new(
+            ExpertGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1269,7 +1269,7 @@ mod tests {
 
     #[test]
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_experts_silu_kc_split_accum() {
+    fn test_gate_up_kc_split_accum() {
         const B: usize = 9;
         const H: usize = 128;
         const I: usize = 64;
@@ -1316,7 +1316,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            ExpertMatMulSilu::<f16>::new(
+            ExpertGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1358,7 +1358,7 @@ mod tests {
 
     #[test]
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_experts_silu_uneven_expert_loads_many_threads() {
+    fn test_gate_up_uneven_expert_loads_many_threads() {
         const B: usize = 13;
         const H: usize = 64;
         const I: usize = 64;
@@ -1409,7 +1409,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            ExpertMatMulSilu::<f16>::new(
+            ExpertGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1462,7 +1462,7 @@ mod tests {
 
     #[test]
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_experts_silu_more_threads_than_tasks() {
+    fn test_gate_up_more_threads_than_tasks() {
         const B: usize = 3;
         const H: usize = 64;
         const I: usize = 64;
@@ -1502,7 +1502,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            ExpertMatMulSilu::<f16>::new(
+            ExpertGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1544,7 +1544,7 @@ mod tests {
 
     #[test]
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_experts_silu_active_expert_with_zero_tokens_keeps_output_zero() {
+    fn test_gate_up_active_expert_with_zero_tokens_keeps_output_zero() {
         const B: usize = 6;
         const H: usize = 64;
         const I: usize = 64;
@@ -1587,7 +1587,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            ExpertMatMulSilu::<f16>::new(
+            ExpertGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1618,7 +1618,7 @@ mod tests {
 
     #[test]
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_experts_matmul_silu_qwen_moe_config() {
+    fn test_gate_up_qwen_moe_config() {
         let batch = 72;
         let hidden = 128 * 32; // 4096
         let inter = 768;
@@ -1670,7 +1670,7 @@ mod tests {
         let mut output = vec![0.0 as f16; num_experts * batch * inter];
 
         unsafe {
-            let op = ExpertMatMulSilu::new(
+            let op = ExpertGateUp::new(
                 input.as_ptr(),
                 gate_weights_nt.as_ptr(),
                 up_weights_nt.as_ptr(),
@@ -1767,7 +1767,7 @@ mod tests {
 
     #[test]
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_silu_stride_capacity_batch_run_must_not_touch_rows_7_8() {
+    fn test_gate_up_stride_capacity_batch_run_must_not_touch_rows_7_8() {
         use std::arch::is_x86_feature_detected;
         if !is_x86_feature_detected!("avx512fp16") {
             eprintln!("skip: avx512fp16 not detected");
@@ -1827,7 +1827,7 @@ mod tests {
         let mut out = vec![0.0f16; E * B_CAP * I];
 
         let op = unsafe {
-            ExpertMatMulSilu::<f16>::new(
+            ExpertGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1872,7 +1872,7 @@ mod tests {
 
     #[test]
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_experts_silu_batch7_capacity9_must_not_touch_rows_7_8() {
+    fn test_gate_up_batch7_capacity9_must_not_touch_rows_7_8() {
         const B_CAP: usize = 9;
         const B_RUN: usize = 7;
         const H: usize = 64;
@@ -1925,7 +1925,7 @@ mod tests {
         let mut out = vec![0.0f16; E * B_CAP * I];
 
         let runner = unsafe {
-            ExpertMatMulSilu::<f16>::new(
+            ExpertGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1979,7 +1979,7 @@ mod tests {
     }
     #[test]
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_experts_matmul_silu_moe_smoke_fast_sampled() {
+    fn test_gate_up_moe_smoke_fast_sampled() {
         // 缩小版“Qwen风格”测试：仍然是 MoE + topk routing + mr=3/nr=32 + kc split
         // 但规模足够小，保证 cargo test 很快跑完
 
@@ -2035,7 +2035,7 @@ mod tests {
         let mut output = vec![0.0 as f16; num_experts * batch * inter];
 
         unsafe {
-            let op = ExpertMatMulSilu::new(
+            let op = ExpertGateUp::new(
                 input.as_ptr(),
                 gate_weights_nt.as_ptr(),
                 up_weights_nt.as_ptr(),

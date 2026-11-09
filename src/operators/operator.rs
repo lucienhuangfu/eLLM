@@ -17,7 +17,7 @@ use crate::operators::linear::{GatedAttention, MatMul, MatMul3, MatMulAdd};
 // use super::mul::matmul_silu_mul_matmul::MatMulSilu;
 use crate::operators::attention::linear_attention::FusedGatedDeltaRule;
 use crate::operators::expert::{
-    ExpertMatMulDown, ExpertMatMulSilu, ExpertMergeAdd, SharedExpertDown, SharedExpertGateUp,
+    ExpertDown, ExpertGateUp, ExpertMergeAdd, SharedExpertDown, SharedExpertGateUp,
     SharedExpertMergeAdd,
 };
 use crate::operators::movement::HeadLookup;
@@ -43,8 +43,8 @@ pub enum Operator<T>
     AddZipMap(AddZipMap<T>),
     GatedAttention(GatedAttention<T>),
     // ComplexZipMap(ComplexZipMap<T>),
-    ExpertMatMulDown(ExpertMatMulDown<T>),
-    ExpertMatMulSilu(ExpertMatMulSilu<T>),
+    ExpertDown(ExpertDown<T>),
+    ExpertGateUp(ExpertGateUp<T>),
     ExpertMergeAdd(ExpertMergeAdd<T>),
     FusedGatedDeltaRule(FusedGatedDeltaRule<T>),
     SharedExpertMergeAdd(SharedExpertMergeAdd<T>),
@@ -116,7 +116,7 @@ where
                 operator.run(total_size, computing_slices, cpu_num, thread_id);
             }
 
-            Self::ExpertMatMulDown(operator) => {
+            Self::ExpertDown(operator) => {
                 operator.run(
                     prefill_size,
                     decode_size,
@@ -127,7 +127,7 @@ where
                 );
             }
 
-            Self::ExpertMatMulSilu(operator) => {
+            Self::ExpertGateUp(operator) => {
                 operator.run(
                     prefill_size,
                     decode_size,
@@ -316,8 +316,8 @@ where
         match self {
             Self::AddZipMap(_) => "AddZipMap",
             Self::GatedAttention(_) => "GatedAttention",
-            Self::ExpertMatMulDown(_) => "ExpertMatMulDown",
-            Self::ExpertMatMulSilu(_) => "ExpertMatMulSilu",
+            Self::ExpertDown(_) => "ExpertDown",
+            Self::ExpertGateUp(_) => "ExpertGateUp",
             Self::ExpertMergeAdd(_) => "ExpertMergeAdd",
             Self::FusedGatedDeltaRule(_) => "FusedGatedDeltaRule",
             Self::SharedExpertMergeAdd(_) => "SharedExpertMergeAdd",
@@ -2189,7 +2189,7 @@ mod test {
         }
 
         unsafe {
-            let runner = crate::operators::expert::ExpertMatMulSilu::<f16>::new(
+            let runner = crate::operators::expert::ExpertGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(), // ✅ 传 NT
                 w_up_nt.as_ptr(),   // ✅ 传 NT
@@ -2207,7 +2207,7 @@ mod test {
                 false,
             );
 
-            let op = Operator::ExpertMatMulSilu(runner);
+            let op = Operator::ExpertGateUp(runner);
             run_operator_all_threads(&op, B, cpu_num);
         }
 
@@ -2298,7 +2298,7 @@ mod test {
         }
 
         unsafe {
-            let runner = crate::operators::expert::ExpertMatMulSilu::<f16>::new(
+            let runner = crate::operators::expert::ExpertGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(), // ✅ NT
                 w_up_nt.as_ptr(),   // ✅ NT
@@ -2316,7 +2316,7 @@ mod test {
                 false,
             );
 
-            let op = Operator::ExpertMatMulSilu(runner);
+            let op = Operator::ExpertGateUp(runner);
             run_operator_all_threads(&op, B, cpu_num);
         }
 
@@ -2532,7 +2532,7 @@ mod test {
         }
 
         unsafe {
-            let runner = crate::operators::expert::ExpertMatMulDown::<f16>::new(
+            let runner = crate::operators::expert::ExpertDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown_nt.as_ptr(), // ✅ NT
                 dense_routing(e, b, ktop, &indice, &weight, &topk),
@@ -2546,7 +2546,7 @@ mod test {
                 false,
             );
 
-            let op = Operator::ExpertMatMulDown(runner);
+            let op = Operator::ExpertDown(runner);
             run_operator_all_threads(&op, b, 1);
         }
 
@@ -2635,7 +2635,7 @@ mod test {
         }
 
         unsafe {
-            let runner = crate::operators::expert::ExpertMatMulDown::<f16>::new(
+            let runner = crate::operators::expert::ExpertDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown_nt.as_ptr(), // ✅ NT
                 dense_routing(e, b, ktop, &indice, &weight, &topk),
@@ -2649,7 +2649,7 @@ mod test {
                 false,
             );
 
-            let op = Operator::ExpertMatMulDown(runner);
+            let op = Operator::ExpertDown(runner);
             run_operator_all_threads(&op, b, 1);
         }
 

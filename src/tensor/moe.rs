@@ -7,7 +7,7 @@ use crate::num_traits::NegInfinity;
 use crate::num_traits::{Exp, Sigmoid, Sqrt};
 use crate::operators::expert::expert_routing::{compact_moe_enabled, ExpertRouting};
 use crate::operators::expert::{
-    ExpertMatMulDown, ExpertMatMulSilu, ExpertMergeAdd, SharedExpertDown, SharedExpertGateUp,
+    ExpertDown, ExpertGateUp, ExpertMergeAdd, SharedExpertDown, SharedExpertGateUp,
     SharedExpertMergeAdd,
 };
 use crate::operators::operator::Operator;
@@ -75,8 +75,8 @@ where
 
         let output_tensor = Self::output_tensor(output_shape, &scope_name);
 
-        let operator = Operator::ExpertMatMulDown(unsafe {
-            ExpertMatMulDown::new(
+        let operator = Operator::ExpertDown(unsafe {
+            ExpertDown::new(
                 self.data,
                 down_weights.data,
                 routing,
@@ -123,8 +123,8 @@ where
 
         let output_tensor = Self::output_tensor(output_shape, &scope_name);
 
-        let operator = Operator::ExpertMatMulSilu(unsafe {
-            ExpertMatMulSilu::new(
+        let operator = Operator::ExpertGateUp(unsafe {
+            ExpertGateUp::new(
                 self.data,
                 gate_weights.data,
                 up_weights.data,
@@ -143,7 +143,7 @@ where
             )
         });
 
-        // Packed copies live in ExpertMatMulSilu; free originals.
+        // Packed copies live in ExpertGateUp; free originals.
         T::with_global(|pool| {
             pool.remove(&gate_weights.tensor_name);
             pool.remove(&up_weights.tensor_name);

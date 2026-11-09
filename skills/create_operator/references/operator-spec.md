@@ -8,7 +8,7 @@ Lookup material for the `create_operator` skill. The workflow lives in [SKILL.md
 |--------|-----------|----------------|
 | attention/ | `Attention<T>` | `AttentionTrait` |
 | elementwise/ | `AddZipMap`, `ComplexZipMap` (`ZipMapTrait`); `SigmoidMap` (`MapTrait`); `SiluMulZipMap` (fused SiLU×mul) | map / zip |
-| expert/ | `ExpertMatMulDown`, `ExpertMatMulSilu`, `ExpertMergeAdd`, `ExpertRouting`, `ExpertTopkNorm` | `ExpertsDownTrait`, `ExpertsSiluTrait`, `MoeMergeTrait`, `ExpertTopkNormTrait` |
+| expert/ | `ExpertDown`, `ExpertGateUp`, `ExpertMergeAdd`, `ExpertRouting`, `ExpertTopkNorm` (sparse) and `SharedExpertDown`, `SharedExpertGateUp`, `SharedExpertMergeAdd` (shared) | `ExpertsDownTrait`, `ExpertsGateUpTrait`, `MoeMergeTrait`, `ExpertTopkNormTrait` |
 | matmul/ | `MatMul`, `MatMul3` (head-by-head K/Q/V), `MatMulAdd` (fused GEMM+residual), `MatMulSigmoid`, `MatMulTopK` | `MatMul*Trait` |
 | normalization/ | `RMSMap` (canonical simple example), `AddRMSZipMap` (fused), `LookupRMS` (embedding+norm) | `MapTrait` |
 | softmax/ | `ExpertsSoftmaxNorm`, `TopKSoftmax` | `SoftmaxTrait`, `TopKSoftmaxTrait` |
@@ -21,7 +21,7 @@ Helpers (top level): `operator.rs` (dispatch enum), `assign.rs` (`assign()` even
 
 There is no central `traits/` directory: each trait lives next to the code it serves.
 
-- **Rule A — single implementor**: the trait is defined in the implementing operator's own file, right above the struct. Examples: `ExpertsDownTrait` in `expert/sparse_expert/expert_matmul_mul.rs`, `MatMulTrait` in `matmul/matmul.rs`, `AttentionTrait` in `attention/full_attention/full_attention.rs`, `TopKSoftmaxTrait` in `softmax/topk_softmax.rs`.
+- **Rule A — single implementor**: the trait is defined in the implementing operator's own file, right above the struct. Examples: `ExpertsDownTrait` in `expert/sparse_expert/expert_down.rs`, `MatMulTrait` in `matmul/matmul.rs`, `AttentionTrait` in `attention/full_attention/full_attention.rs`, `TopKSoftmaxTrait` in `softmax/topk_softmax.rs`.
 - **Rule B — shared within a family**: the trait lives in the family directory's `traits.rs`. Examples: `elementwise/traits.rs` (`ZipMapTrait`, `MapTrait`), `softmax/traits.rs` (`SoftmaxTrait`).
 
 ```rust
@@ -39,7 +39,7 @@ Dispatch entry (called once per worker per round): `Operator::run(prefill_size, 
 | Signature | Used by | Dispatch |
 |-----------|---------|----------|
 | `(prefill, decode, total, cpu_num, thread_id)` | AddRMSZipMap, AddZipMap, MatMul, MatMulSigmoid, ExpertsSoftmaxNorm, MatMulTopK | `run_simple!` |
-| `(prefill, decode, total, lift, cpu_num, thread_id)` | RMSMap, MatMulAdd, ExpertsMatMulDown/Silu/MergeAdd/TopkNorm | explicit |
+| `(prefill, decode, total, lift, cpu_num, thread_id)` | RMSMap, MatMulAdd, ExpertDown/ExpertGateUp/ExpertMergeAdd/ExpertTopkNorm | explicit |
 | `(total, cpu_num, thread_id)` | SigmoidMap | explicit |
 | `(total, computing_slices, cpu_num, thread_id)` | Attention, LiftVector | explicit |
 | `(total, cpu_num, thread_id, computing_slices)` | LookupRMS | explicit |
@@ -56,7 +56,7 @@ Declare the file in its family module, then re-export by role:
 | `transform` | elementwise / normalization maps and zips |
 | `linear` | GEMM-family and attention |
 | `routing` | MoE routing / topk / softmax |
-| `expert` / `expert_imports` | MoE expert compute (`#[allow(non_snake_case)]` aliases like `ExpertMatMulDown as ExpertsMatMulDown`) |
+| `expert` / `expert_imports` | MoE expert compute (`sparse_expert/` + `shared_expert/` re-exports, no aliases) |
 | `movement` | memory movement |
 | `testing` | test-only operators |
 
