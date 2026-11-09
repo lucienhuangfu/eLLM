@@ -5,13 +5,12 @@ use crate::kernel::common::matmul_params::MatMulParams;
 use crate::mem_mgr::mem_pool::GlobalMemPool;
 use crate::num_traits::NegInfinity;
 use crate::num_traits::{Exp, Sigmoid, Sqrt};
-use crate::operators::expert::expert_routing::{compact_moe_enabled, ExpertRouting};
-use crate::operators::expert::{
-    ExpertDown, ExpertGateUp, ExpertMergeAdd, SharedExpertDown, SharedExpertGateUp,
-    SharedExpertMergeAdd,
+use crate::operators::moe::routing::{compact_moe_enabled, MoeRouting};
+use crate::operators::moe::{
+    SharedDown, SharedGateUp, SharedMergeAdd, SparseDown, SparseGateUp, SparseMergeAdd,
 };
 use crate::operators::operator::Operator;
-use crate::operators::routing::{ExpertSoftmaxNorm, ExpertTopkNorm, MatMulSigmoid, TopKSoftmax};
+use crate::operators::routing::{MatMulSigmoid, MoeSoftmaxNorm, MoeTopkNorm, TopKSoftmax};
 
 use super::{GlobalOperatorQueue, Tensor};
 
@@ -30,10 +29,10 @@ where
         + GlobalMemPool
         + GlobalOperatorQueue,
 {
-    pub fn experts_merge_add(
+    pub fn sparse_merge_add(
         &self,
         residual: &Tensor<T>,
-        routing: ExpertRouting<T>,
+        routing: MoeRouting<T>,
         decode_only_flag: bool,
         scope_name: String,
     ) -> Self {
@@ -41,7 +40,7 @@ where
 
         let output_tensor = Self::output_tensor(output_shape, &scope_name);
 
-        let operator = Operator::ExpertMergeAdd(ExpertMergeAdd::new(
+        let operator = Operator::SparseMergeAdd(SparseMergeAdd::new(
             self.data,
             residual.data,
             routing,
@@ -59,10 +58,10 @@ where
         output_tensor
     }
 
-    pub fn experts_matmul_mul(
+    pub fn sparse_down(
         &self,
         down_weights: &Tensor<T>,
-        routing: ExpertRouting<T>,
+        routing: MoeRouting<T>,
         num_experts_per_tok: usize,
         params: MatMulParams,
         decode_only_flag: bool,
@@ -75,8 +74,8 @@ where
 
         let output_tensor = Self::output_tensor(output_shape, &scope_name);
 
-        let operator = Operator::ExpertDown(unsafe {
-            ExpertDown::new(
+        let operator = Operator::SparseDown(unsafe {
+            SparseDown::new(
                 self.data,
                 down_weights.data,
                 routing,
@@ -97,11 +96,11 @@ where
         output_tensor
     }
 
-    pub fn experts_matmul_silu_mul_matmul(
+    pub fn sparse_gate_up(
         &self,
         gate_weights: &Tensor<T>,
         up_weights: &Tensor<T>,
-        routing: ExpertRouting<T>,
+        routing: MoeRouting<T>,
         params: MatMulParams,
         decode_only_flag: bool,
         scope_name: String,
@@ -123,8 +122,8 @@ where
 
         let output_tensor = Self::output_tensor(output_shape, &scope_name);
 
-        let operator = Operator::ExpertGateUp(unsafe {
-            ExpertGateUp::new(
+        let operator = Operator::SparseGateUp(unsafe {
+            SparseGateUp::new(
                 self.data,
                 gate_weights.data,
                 up_weights.data,
@@ -143,7 +142,7 @@ where
             )
         });
 
-        // Packed copies live in ExpertGateUp; free originals.
+        // Packed copies live in SparseGateUp; free originals.
         T::with_global(|pool| {
             pool.remove(&gate_weights.tensor_name);
             pool.remove(&up_weights.tensor_name);
@@ -177,7 +176,7 @@ where
     /// Returns routed `[token, K, H]` and shared `[token, H]`. When `shared_inter == 0` the shared
     /// weights are `None` (null pointers, never read) and Phase A is skipped → routed-only.
     #[allow(clippy::too_many_arguments)]
-    pub fn experts_mlp_fused(
+    pub fn moe_mlp_fused(
         &self,
         gate_weights: &Tensor<T>,                // [E, I, H]
         up_weights: &Tensor<T>,                  // [E, I, H]
@@ -185,7 +184,7 @@ where
         shared_gate_weights: Option<&Tensor<T>>, // [Is, H]
         shared_up_weights: Option<&Tensor<T>>,   // [Is, H]
         shared_down_weights: Option<&Tensor<T>>, // [H, Is]
-        routing: ExpertRouting<T>,
+        routing: MoeRouting<T>,
         num_experts_per_tok: usize,
         shared_inter: usize,
         decode_only_flag: bool,
@@ -220,9 +219,9 @@ where
 
         let null_ptr: *const T = std::ptr::null();
 
-        // Enqueue SharedExpertGateUp.
-        let gate_up_op = Operator::SharedExpertGateUp(unsafe {
-            SharedExpertGateUp::new(
+        // Enqueue SharedGateUp.
+        let gate_up_op = Operator::SharedGateUp(unsafe {
+            SharedGateUp::new(
                 self.data,
                 gate_weights.data,
                 up_weights.data,
@@ -246,9 +245,9 @@ where
         });
         Self::enqueue(gate_up_op);
 
-        // Enqueue SharedExpertDown.
-        let down_op = Operator::SharedExpertDown(unsafe {
-            SharedExpertDown::new(
+        // Enqueue SharedDown.
+        let down_op = Operator::SharedDown(unsafe {
+            SharedDown::new(
                 routed_nonlin.data,
                 shared_nonlin.data,
                 down_weights.data,
@@ -278,13 +277,13 @@ where
     /// 合并 residual + routed slot +（可选）带门控的 shared expert 输出。routed-only 模型
     /// 传 `None`，此时用空指针，算子跳过带门控的 shared 项。
     #[allow(clippy::too_many_arguments)]
-    pub fn experts_merge_add_fused(
+    pub fn moe_merge_add_fused(
         &self,
         residual: &Tensor<T>,                   // [token, H]
         shared_out: Option<&Tensor<T>>,         // [token, H]
         shared_gate_weight: Option<&Tensor<T>>, // [H]
         input_hidden: &Tensor<T>,               // [token, H]
-        routing: ExpertRouting<T>,
+        routing: MoeRouting<T>,
         decode_only_flag: bool,
         scope_name: String,
     ) -> Self {
@@ -292,7 +291,7 @@ where
         let output_tensor = Self::output_tensor(output_shape, &scope_name);
 
         let null_ptr: *const T = std::ptr::null();
-        let operator = Operator::SharedExpertMergeAdd(SharedExpertMergeAdd::new(
+        let operator = Operator::SharedMergeAdd(SharedMergeAdd::new(
             self.data,
             residual.data,
             shared_out.map(|t| t.data as *const T).unwrap_or(null_ptr),
@@ -340,12 +339,12 @@ where
         num_experts_per_tok: usize,
         decode_only_flag: bool,
         _scope_name: String,
-    ) -> ExpertRouting<T> {
+    ) -> MoeRouting<T> {
         let token_count = self.row_count();
         let routing =
-            unsafe { Self::allocate_expert_routing(num_experts, token_count, num_experts_per_tok) };
+            unsafe { Self::allocate_moe_routing(num_experts, token_count, num_experts_per_tok) };
 
-        let operator = Operator::ExpertSoftmaxNorm(ExpertSoftmaxNorm::new(
+        let operator = Operator::MoeSoftmaxNorm(MoeSoftmaxNorm::new(
             self.data,
             routing,
             token_count,
@@ -410,12 +409,12 @@ where
         num_experts_per_tok: usize,
         decode_only_flag: bool,
         _scope_name: String,
-    ) -> ExpertRouting<T> {
+    ) -> MoeRouting<T> {
         let token_count = self.row_count();
         let routing =
-            unsafe { Self::allocate_expert_routing(num_experts, token_count, num_experts_per_tok) };
+            unsafe { Self::allocate_moe_routing(num_experts, token_count, num_experts_per_tok) };
 
-        let operator = Operator::ExpertTopkNorm(ExpertTopkNorm::new(
+        let operator = Operator::MoeTopkNorm(MoeTopkNorm::new(
             self.data,
             routing,
             token_count,
@@ -427,11 +426,11 @@ where
         routing
     }
 
-    unsafe fn allocate_expert_routing(
+    unsafe fn allocate_moe_routing(
         num_experts: usize,
         num_tokens: usize,
         num_topk: usize,
-    ) -> ExpertRouting<T> {
+    ) -> MoeRouting<T> {
         let mut expert_counts_box = AlignedBox::<AtomicUsize>::allocate(num_experts);
         let expert_counts = expert_counts_box.as_mut_ptr();
         std::mem::forget(expert_counts_box);
@@ -461,7 +460,7 @@ where
             std::mem::forget(topk_indices);
             ptr
         };
-        ExpertRouting {
+        MoeRouting {
             expert_counts: crate::operators::send_sync_ptr::MutPtr { ptr: expert_counts },
             index_tensor: crate::operators::send_sync_ptr::MutPtr { ptr: index_tensor },
             score_tensor: crate::operators::send_sync_ptr::MutPtr { ptr: score_tensor },

@@ -2,7 +2,7 @@ use std::ops::{AddAssign, Neg, Sub};
 
 use crate::mem_mgr::mem_pool::GlobalMemPool;
 use crate::num_traits::{Exp, NegInfinity, Sigmoid, Sqrt};
-use crate::operators::expert::expert_routing::ExpertRouting;
+use crate::operators::moe::routing::MoeRouting;
 use crate::tensor::{GlobalOperatorQueue, Tensor};
 
 use super::router_sigmoid::SparseMoeSigmoidRouter;
@@ -68,7 +68,7 @@ where
         &self,
         hidden_states: &Tensor<T>,
         decode_only_flag: bool,
-    ) -> ExpertRouting<T> {
+    ) -> MoeRouting<T> {
         match self {
             Self::Softmax(router) => router.forward(hidden_states, decode_only_flag),
             Self::Sigmoid(router) => router.forward(hidden_states, decode_only_flag),

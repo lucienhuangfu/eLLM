@@ -7,25 +7,25 @@ use crate::kernel::x86_64;
 use crate::mem_mgr::allocator::AlignedBox;
 use crate::num_traits::{exp::Exp, sqrt::Sqrt};
 use crate::operators::assign::assign;
-use crate::operators::expert::expert_routing::ExpertRouting;
+use crate::operators::moe::routing::MoeRouting;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 use crate::operators::softmax::traits::SoftmaxTrait;
 
 #[derive(Clone)]
-pub struct ExpertSoftmaxNorm<T> {
+pub struct MoeSoftmaxNorm<T> {
     // [prefill_size, num_experts]
     ptr1: ConstPtr<T>,
     pub topk_values_ptr: MutPtr<T>,
-    pub routing: ExpertRouting<T>,
+    pub routing: MoeRouting<T>,
     num_experts: usize,
     num_topk: usize,
     decode_only_flag: bool,
 }
 
-impl<T: Sqrt + Default> ExpertSoftmaxNorm<T> {
+impl<T: Sqrt + Default> MoeSoftmaxNorm<T> {
     pub fn new(
         ptr1: *const T,
-        routing: ExpertRouting<T>,
+        routing: MoeRouting<T>,
         batch_size: usize,
         num_experts: usize,
         num_topk: usize,
@@ -51,7 +51,7 @@ impl<T: Sqrt + Default> ExpertSoftmaxNorm<T> {
     }
 }
 
-impl<T: Sqrt + Exp + Default + AddAssign + Sub<Output = T> + Copy> ExpertSoftmaxNorm<T> {
+impl<T: Sqrt + Exp + Default + AddAssign + Sub<Output = T> + Copy> MoeSoftmaxNorm<T> {
     pub fn run(
         &self,
         prefill_size: usize,
@@ -110,7 +110,7 @@ impl<T: Sqrt + Exp + Default + AddAssign + Sub<Output = T> + Copy> ExpertSoftmax
 }
 
 impl<T: Sqrt + Exp + Default + AddAssign + Sub<Output = T> + Copy> SoftmaxTrait<T>
-    for ExpertSoftmaxNorm<T>
+    for MoeSoftmaxNorm<T>
 {
     default fn compute(
         &self,
@@ -130,7 +130,7 @@ impl<T: Sqrt + Exp + Default + AddAssign + Sub<Output = T> + Copy> SoftmaxTrait<
     }
 }
 
-impl SoftmaxTrait<f16> for ExpertSoftmaxNorm<f16> {
+impl SoftmaxTrait<f16> for MoeSoftmaxNorm<f16> {
     fn compute(
         &self,
         input_ptr: *const f16,
@@ -158,7 +158,7 @@ impl SoftmaxTrait<f16> for ExpertSoftmaxNorm<f16> {
     }
 }
 
-impl SoftmaxTrait<f32> for ExpertSoftmaxNorm<f32> {
+impl SoftmaxTrait<f32> for MoeSoftmaxNorm<f32> {
     fn compute(
         &self,
         input_ptr: *const f32,
@@ -187,18 +187,12 @@ mod test {
         num_experts: usize,
         num_tokens: usize,
         num_topk: usize,
-    ) -> ExpertRouting<T> {
-        unsafe {
-            crate::operators::expert::expert_routing::empty_routing(
-                num_experts,
-                num_tokens,
-                num_topk,
-            )
-        }
+    ) -> MoeRouting<T> {
+        unsafe { crate::operators::moe::routing::empty_routing(num_experts, num_tokens, num_topk) }
     }
 
     unsafe fn compact_score<T: Copy>(
-        routing: ExpertRouting<T>,
+        routing: MoeRouting<T>,
         expert: usize,
         token: usize,
     ) -> Option<T> {
@@ -213,7 +207,7 @@ mod test {
     }
 
     #[test]
-    fn test_experts_softmax_norm_f32() {
+    fn test_moe_softmax_norm_f32() {
         if !std::arch::is_x86_feature_detected!("avx2") {
             println!("AVX2 not supported, skipping test.");
             return;
@@ -237,7 +231,7 @@ mod test {
 
         let routing = test_routing::<f32>(num_experts, num_tokens, num_topk);
 
-        let operator = ExpertSoftmaxNorm::<f32>::new(
+        let operator = MoeSoftmaxNorm::<f32>::new(
             input_data.as_ptr(),
             routing,
             batch_size,
@@ -307,7 +301,7 @@ mod test {
 
     #[test]
     // #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_experts_softmax_norm_f16() {
+    fn test_moe_softmax_norm_f16() {
         if !std::arch::is_x86_feature_detected!("avx512fp16") {
             println!("AVX512FP16 not supported, skipping test.");
             return;
@@ -339,7 +333,7 @@ mod test {
 
         let routing = test_routing::<f16>(num_experts, num_tokens, num_topk);
 
-        let operator = ExpertSoftmaxNorm::<f16>::new(
+        let operator = MoeSoftmaxNorm::<f16>::new(
             input_data.as_ptr(),
             routing,
             batch_size,

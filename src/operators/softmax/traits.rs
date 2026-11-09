@@ -1,8 +1,8 @@
 // === operators/softmax/traits.rs ===
 // Shared micro-kernel interface of the softmax family. The implementing
-// operator ExpertSoftmaxNorm lives under expert/, but the semantics belong
+// operator MoeSoftmaxNorm lives under moe/, but the semantics belong
 // to softmax, so the trait stays here.
-// softmax 家族的共享微内核接口。实现算子 ExpertSoftmaxNorm 位于 expert/
+// softmax 家族的共享微内核接口。实现算子 MoeSoftmaxNorm 位于 moe/
 // 目录，但语义属于 softmax 家族，因此 trait 放在这里。
 
 /// Softmax + top-k normalize micro-kernel interface.

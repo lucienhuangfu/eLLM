@@ -141,20 +141,20 @@ fn test_sparse_moe_queue_structure() {
             _ => panic!("op[0] should be MatMul"),
         }
         match &q[1] {
-            Operator::ExpertSoftmaxNorm(_) => {}
-            _ => panic!("op[1] should be ExpertSoftmaxNorm"),
+            Operator::MoeSoftmaxNorm(_) => {}
+            _ => panic!("op[1] should be MoeSoftmaxNorm"),
         }
         match &q[2] {
-            Operator::SharedExpertGateUp(_) => {}
-            _ => panic!("op[2] should be SharedExpertGateUp"),
+            Operator::SharedGateUp(_) => {}
+            _ => panic!("op[2] should be SharedGateUp"),
         }
         match &q[3] {
-            Operator::SharedExpertDown(_) => {}
-            _ => panic!("op[3] should be SharedExpertDown"),
+            Operator::SharedDown(_) => {}
+            _ => panic!("op[3] should be SharedDown"),
         }
         match &q[4] {
-            Operator::SharedExpertMergeAdd(_) => {}
-            _ => panic!("op[4] should be SharedExpertMergeAdd"),
+            Operator::SharedMergeAdd(_) => {}
+            _ => panic!("op[4] should be SharedMergeAdd"),
         }
     });
 }
@@ -177,20 +177,20 @@ fn test_sparse_moe_sigmoid_queue_structure() {
             _ => panic!("op[0] should be MatMulSigmoid"),
         }
         match &q[1] {
-            Operator::ExpertTopkNorm(_) => {}
-            _ => panic!("op[1] should be ExpertTopkNorm"),
+            Operator::MoeTopkNorm(_) => {}
+            _ => panic!("op[1] should be MoeTopkNorm"),
         }
         match &q[2] {
-            Operator::SharedExpertGateUp(_) => {}
-            _ => panic!("op[2] should be SharedExpertGateUp"),
+            Operator::SharedGateUp(_) => {}
+            _ => panic!("op[2] should be SharedGateUp"),
         }
         match &q[3] {
-            Operator::SharedExpertDown(_) => {}
-            _ => panic!("op[3] should be SharedExpertDown"),
+            Operator::SharedDown(_) => {}
+            _ => panic!("op[3] should be SharedDown"),
         }
         match &q[4] {
-            Operator::SharedExpertMergeAdd(_) => {}
-            _ => panic!("op[4] should be SharedExpertMergeAdd"),
+            Operator::SharedMergeAdd(_) => {}
+            _ => panic!("op[4] should be SharedMergeAdd"),
         }
     });
 }
@@ -211,16 +211,16 @@ fn test_sparse_moe_shared_queue_structure() {
         assert_eq!(q.len(), 5, "Expected 5 operators, got {}", q.len());
 
         match &q[2] {
-            Operator::SharedExpertGateUp(_) => {}
-            _ => panic!("op[2] should be SharedExpertGateUp"),
+            Operator::SharedGateUp(_) => {}
+            _ => panic!("op[2] should be SharedGateUp"),
         }
         match &q[3] {
-            Operator::SharedExpertDown(_) => {}
-            _ => panic!("op[3] should be SharedExpertDown"),
+            Operator::SharedDown(_) => {}
+            _ => panic!("op[3] should be SharedDown"),
         }
         match &q[4] {
-            Operator::SharedExpertMergeAdd(_) => {}
-            _ => panic!("op[4] should be SharedExpertMergeAdd"),
+            Operator::SharedMergeAdd(_) => {}
+            _ => panic!("op[4] should be SharedMergeAdd"),
         }
     });
 }

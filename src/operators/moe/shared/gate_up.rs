@@ -1,4 +1,4 @@
-// === operators/expert/shared_expert/shared_expert_gate_up.rs ===
+// === operators/moe/shared/gate_up.rs ===
 #![allow(non_snake_case)]
 
 use std::marker::PhantomData;
@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use crate::num_traits::Sigmoid;
 
 use crate::operators::assign::assign;
-use crate::operators::expert::expert_routing::ExpertRouting;
+use crate::operators::moe::routing::MoeRouting;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 
 // Variable naming used in this operator:
@@ -35,7 +35,7 @@ use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 ///   shared  gate/up [Is,H]  stride H.
 /// Compute is plain scalar Rust; no f16 / AVX-512 specialization yet.
 #[derive(Clone)]
-pub struct SharedExpertGateUp<T> {
+pub struct SharedGateUp<T> {
     pub input_ptr: ConstPtr<T>, // Input hidden states: [B,H].
 
     // Routed gate/up weights (NT).
@@ -46,7 +46,7 @@ pub struct SharedExpertGateUp<T> {
     pub shared_gate_nt_ptr: ConstPtr<T>,
     pub shared_up_nt_ptr: ConstPtr<T>,
 
-    pub routing: ExpertRouting<T>,
+    pub routing: MoeRouting<T>,
 
     pub routed_nonlin_ptr: MutPtr<T>, // Compact routed nonlin: [total_routes_cap, I].
     pub shared_nonlin_ptr: MutPtr<T>, // Shared nonlin: [B, Is].
@@ -66,7 +66,7 @@ pub struct SharedExpertGateUp<T> {
     _marker: PhantomData<T>,
 }
 
-impl<T> SharedExpertGateUp<T>
+impl<T> SharedGateUp<T>
 where
     T: Copy + Default,
 {
@@ -77,7 +77,7 @@ where
         up_nt_ptr: *const T,          // [E,I,H] NT
         shared_gate_nt_ptr: *const T, // [Is,H] NT
         shared_up_nt_ptr: *const T,   // [Is,H] NT
-        routing: ExpertRouting<T>,
+        routing: MoeRouting<T>,
         routed_nonlin_ptr: *mut T, // [total_routes_cap, I]
         shared_nonlin_ptr: *mut T, // [B, Is]
         batch: usize,
@@ -131,7 +131,7 @@ where
     }
 }
 
-impl<T> SharedExpertGateUp<T>
+impl<T> SharedGateUp<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default + Sigmoid,
 {
@@ -277,7 +277,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::operators::expert::expert_routing::routing_from_dense;
+    use crate::operators::moe::routing::routing_from_dense;
 
     #[inline]
     fn silu(x: f32) -> f32 {
@@ -352,7 +352,7 @@ mod tests {
         unsafe {
             let routing =
                 routing_from_dense(E, B, KTOP, indice.as_ptr(), score.as_ptr(), topk.as_ptr());
-            let op = SharedExpertGateUp::<f32>::new(
+            let op = SharedGateUp::<f32>::new(
                 x.as_ptr(),
                 gate_nt.as_ptr(),
                 up_nt.as_ptr(),
@@ -466,7 +466,7 @@ mod tests {
             let routing =
                 routing_from_dense(E, B, KTOP, indice.as_ptr(), score.as_ptr(), topk.as_ptr());
             let null: *const f32 = std::ptr::null();
-            let op = SharedExpertGateUp::<f32>::new(
+            let op = SharedGateUp::<f32>::new(
                 x.as_ptr(),
                 gate_nt.as_ptr(),
                 up_nt.as_ptr(),

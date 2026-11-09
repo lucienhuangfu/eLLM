@@ -1,4 +1,4 @@
-// === operators/expert/sparse_expert/expert_merge_add.rs ===
+// === operators/moe/sparse/merge_add.rs ===
 #![allow(non_snake_case)]
 
 use crate::kernel;
@@ -7,7 +7,7 @@ use std::ops::{Add, Mul};
 use std::sync::atomic::Ordering;
 
 use crate::operators::assign::assign;
-use crate::operators::expert::expert_routing::ExpertRouting;
+use crate::operators::moe::routing::MoeRouting;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 
 // Variable naming used in this operator:
@@ -23,7 +23,7 @@ use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 
 /// Merge-add micro-kernel interface of the routed expert outputs.
 /// routed expert 输出合并加法的微内核接口。
-pub trait MoeMergeTrait<T> {
+pub trait SparseMergeAddTrait<T> {
     fn merge_add(&self, out_row: *mut T, add_row: *const T, len: usize);
 }
 
@@ -37,15 +37,15 @@ pub trait MoeMergeTrait<T> {
 /// This stage has no matrix multiplication; it only performs elementwise add.
 /// 这一阶段不做矩阵乘法，只做逐元素加法。
 ///
-/// SIMD selection is delegated to MoeMergeTrait::merge_add.
-/// 是否使用 SIMD 由 MoeMergeTrait::merge_add 决定。
+/// SIMD selection is delegated to SparseMergeAddTrait::merge_add.
+/// 是否使用 SIMD 由 SparseMergeAddTrait::merge_add 决定。
 #[derive(Clone)]
-pub struct ExpertMergeAdd<T> {
+pub struct SparseMergeAdd<T> {
     pub input_ptr: ConstPtr<T>, // Expert outputs: [num_tokens,K,H]. expert 输出。
     pub residual_ptr: ConstPtr<T>, // Residual rows: [num_tokens,H]. residual 行。
     pub output_ptr: MutPtr<T>,  // Merged output: [num_tokens,H]. 合并后的输出。
 
-    pub routing: ExpertRouting<T>,
+    pub routing: MoeRouting<T>,
 
     pub sequence_chunk_size: usize,
     pub batch_size: usize,
@@ -60,14 +60,14 @@ pub struct ExpertMergeAdd<T> {
     pub decode_only_flag: bool,
 }
 
-impl<T> ExpertMergeAdd<T>
+impl<T> SparseMergeAdd<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default,
 {
     pub fn new(
         input_ptr: *const T,    // Expert outputs: [num_tokens,K,H]. expert 输出。
         residual_ptr: *const T, // Residual rows: [num_tokens,H]. residual 行。
-        routing: ExpertRouting<T>,
+        routing: MoeRouting<T>,
         output_ptr: *mut T, // Merged output: [num_tokens,H]. 合并后的输出。
         sequence_chunk_size: usize,
         batch_size: usize,
@@ -156,10 +156,10 @@ where
     }
 }
 
-/* ------------------ MoeMergeTrait default implementation: generic scalar path ------------------ */
-/* ------------------ MoeMergeTrait 默认实现：generic 标量路径 ------------------ */
+/* ------------------ SparseMergeAddTrait default implementation: generic scalar path ------------------ */
+/* ------------------ SparseMergeAddTrait 默认实现：generic 标量路径 ------------------ */
 
-impl<T> MoeMergeTrait<T> for ExpertMergeAdd<T>
+impl<T> SparseMergeAddTrait<T> for SparseMergeAdd<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default,
 {
@@ -174,10 +174,10 @@ where
     }
 }
 
-/* ------------------ MoeMergeTrait<f16> specialization: AVX-512 path ------------------ */
-/* ------------------ MoeMergeTrait<f16> 特化：AVX-512 路径 ------------------ */
+/* ------------------ SparseMergeAddTrait<f16> specialization: AVX-512 path ------------------ */
+/* ------------------ SparseMergeAddTrait<f16> 特化：AVX-512 路径 ------------------ */
 
-impl MoeMergeTrait<f16> for ExpertMergeAdd<f16> {
+impl SparseMergeAddTrait<f16> for SparseMergeAdd<f16> {
     fn merge_add(&self, out_row: *mut f16, add_row: *const f16, len: usize) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
         unsafe {
@@ -217,17 +217,11 @@ mod tests {
         }
     }
 
-    fn test_routing(num_experts: usize, num_tokens: usize, num_topk: usize) -> ExpertRouting<f16> {
-        unsafe {
-            crate::operators::expert::expert_routing::empty_routing(
-                num_experts,
-                num_tokens,
-                num_topk,
-            )
-        }
+    fn test_routing(num_experts: usize, num_tokens: usize, num_topk: usize) -> MoeRouting<f16> {
+        unsafe { crate::operators::moe::routing::empty_routing(num_experts, num_tokens, num_topk) }
     }
 
-    unsafe fn set_all_counts(routing: ExpertRouting<f16>, count: usize) {
+    unsafe fn set_all_counts(routing: MoeRouting<f16>, count: usize) {
         for e in 0..routing.num_experts {
             (&*routing.expert_counts.ptr.add(e)).store(count, Ordering::Release);
         }
@@ -265,7 +259,7 @@ mod tests {
             }
         }
 
-        let runner = ExpertMergeAdd::<f16>::new(
+        let runner = SparseMergeAdd::<f16>::new(
             input.as_ptr(),
             residual.as_ptr(),
             test_routing(num_experts, num_tokens, K),
@@ -317,7 +311,7 @@ mod tests {
             }
         }
 
-        let runner = ExpertMergeAdd::<f16>::new(
+        let runner = SparseMergeAdd::<f16>::new(
             input.as_ptr(),
             residual.as_ptr(),
             test_routing(num_experts, num_tokens, K),
@@ -369,7 +363,7 @@ mod tests {
             }
         }
 
-        let runner = ExpertMergeAdd::<f16>::new(
+        let runner = SparseMergeAdd::<f16>::new(
             input.as_ptr(),
             residual.as_ptr(),
             test_routing(num_experts, num_tokens, K),
@@ -407,7 +401,7 @@ mod tests {
             set_all_counts(routing, num_tokens);
         }
 
-        let runner = ExpertMergeAdd::<f16>::new(
+        let runner = SparseMergeAdd::<f16>::new(
             input.as_ptr(),
             residual.as_ptr(),
             routing,
@@ -471,7 +465,7 @@ mod tests {
         }
 
         unsafe {
-            let op = ExpertMergeAdd::new(
+            let op = SparseMergeAdd::new(
                 input.as_ptr(),
                 residual.as_ptr(),
                 routing,
@@ -550,7 +544,7 @@ mod tests {
 
         let num_experts = 4usize;
 
-        let op = ExpertMergeAdd::<f16>::new(
+        let op = SparseMergeAdd::<f16>::new(
             input.as_ptr(),
             residual.as_ptr(),
             test_routing(num_experts, num_tokens_cap, k),

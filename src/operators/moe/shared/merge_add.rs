@@ -1,4 +1,4 @@
-// === operators/expert/shared_expert/shared_expert_merge_add.rs ===
+// === operators/moe/shared/merge_add.rs ===
 #![allow(non_snake_case)]
 
 use std::marker::PhantomData;
@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use crate::num_traits::Sigmoid;
 
 use crate::operators::assign::assign;
-use crate::operators::expert::expert_routing::ExpertRouting;
+use crate::operators::moe::routing::MoeRouting;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 
 // Variable naming used in this operator:
@@ -49,7 +49,7 @@ pub trait SharedMergeAddTrait<T> {
 /// Compute is plain scalar Rust; no f16 / AVX-512 specialization yet.
 /// compute 为普通标量 Rust；暂不做 f16 / AVX-512 特化。
 #[derive(Clone)]
-pub struct SharedExpertMergeAdd<T> {
+pub struct SharedMergeAdd<T> {
     pub input_ptr: ConstPtr<T>,    // Routed expert outputs: [num_tokens,K,H].
     pub residual_ptr: ConstPtr<T>, // Residual rows: [num_tokens,H].
     pub shared_down_ptr: ConstPtr<T>, // Shared down output: [num_tokens,H].
@@ -57,7 +57,7 @@ pub struct SharedExpertMergeAdd<T> {
     pub input_hidden_ptr: ConstPtr<T>, // MoE block input x: [num_tokens,H].
     pub output_ptr: MutPtr<T>,     // Merged output: [num_tokens,H].
 
-    pub routing: ExpertRouting<T>,
+    pub routing: MoeRouting<T>,
 
     pub sequence_chunk_size: usize,
     pub batch_size: usize,
@@ -74,7 +74,7 @@ pub struct SharedExpertMergeAdd<T> {
     _marker: PhantomData<T>,
 }
 
-impl<T> SharedExpertMergeAdd<T> {
+impl<T> SharedMergeAdd<T> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         input_ptr: *const T,              // Routed expert outputs: [num_tokens,K,H].
@@ -82,7 +82,7 @@ impl<T> SharedExpertMergeAdd<T> {
         shared_down_ptr: *const T,        // Shared down output: [num_tokens,H].
         shared_gate_weight_ptr: *const T, // Shared gate weight: [H].
         input_hidden_ptr: *const T,       // MoE block input x: [num_tokens,H].
-        routing: ExpertRouting<T>,
+        routing: MoeRouting<T>,
         output_ptr: *mut T, // Merged output: [num_tokens,H].
         sequence_chunk_size: usize,
         batch_size: usize,
@@ -118,7 +118,7 @@ impl<T> SharedExpertMergeAdd<T> {
     }
 }
 
-impl<T> SharedExpertMergeAdd<T>
+impl<T> SharedMergeAdd<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default + Sigmoid,
 {
@@ -218,7 +218,7 @@ where
 /* -------------------- SharedMergeAddTrait scalar implementation -------------------- */
 /* -------------------- SharedMergeAddTrait 标量实现 -------------------- */
 
-impl<T> SharedMergeAddTrait<T> for SharedExpertMergeAdd<T>
+impl<T> SharedMergeAddTrait<T> for SharedMergeAdd<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default + Sigmoid,
 {
@@ -250,7 +250,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::operators::expert::expert_routing::empty_routing;
+    use crate::operators::moe::routing::empty_routing;
 
     #[inline]
     fn sigmoid_f32(x: f32) -> f32 {
@@ -261,7 +261,7 @@ mod tests {
     const K: usize = 2; // num_experts_per_token
     const E: usize = 2; // num_experts
 
-    unsafe fn set_all_counts(routing: ExpertRouting<f32>, count: usize) {
+    unsafe fn set_all_counts(routing: MoeRouting<f32>, count: usize) {
         for e in 0..routing.num_experts {
             (&*routing.expert_counts.ptr.add(e)).store(count, Ordering::Release);
         }
@@ -296,7 +296,7 @@ mod tests {
         unsafe { set_all_counts(routing, num_tokens) };
 
         unsafe {
-            let op = SharedExpertMergeAdd::<f32>::new(
+            let op = SharedMergeAdd::<f32>::new(
                 input.as_ptr(),
                 residual.as_ptr(),
                 shared_down.as_ptr(),

@@ -1,7 +1,7 @@
 use std::ops::{AddAssign, Neg, Sub};
 
 use crate::kernel::common::matmul_params::MatMulParams;
-use crate::operators::expert::expert_routing::ExpertRouting;
+use crate::operators::moe::routing::MoeRouting;
 // removed custom Sigmoid/Sqrt traits; use standard numeric ops instead
 use crate::mem_mgr::mem_pool::GlobalMemPool;
 use crate::num_traits::{Exp, NegInfinity, Sigmoid, Sqrt};
@@ -58,7 +58,7 @@ where
         &self,
         hidden_states: &Tensor<T>,
         decode_only_flag: bool,
-    ) -> ExpertRouting<T> {
+    ) -> MoeRouting<T> {
         let gate_output = hidden_states.matmul(
             &self.gate_weight,
             MatMulParams {

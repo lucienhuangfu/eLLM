@@ -11,7 +11,7 @@ pub fn compact_moe_enabled() -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ExpertTaskMeta {
+pub(crate) struct MoeTaskMeta {
     /// Expert id for this contiguous task range.
     /// 这个连续任务区间对应的 expert 编号。
     pub expert_id: usize,
@@ -33,10 +33,10 @@ pub(crate) struct ExpertTaskMeta {
 /// 将一个全局 task id 分配到对应 expert 以及该 expert 内部的局部矩阵 tile。
 #[inline(always)]
 pub(crate) fn task_assign(
-    expert_tasks: &[ExpertTaskMeta],
+    expert_tasks: &[MoeTaskMeta],
     output_column_tile_count: usize,
     task_id: usize,
-) -> Option<(ExpertTaskMeta, usize, usize)> {
+) -> Option<(MoeTaskMeta, usize, usize)> {
     let task_meta_index = expert_tasks.partition_point(|meta| meta.task_end <= task_id);
     let task_meta = *expert_tasks.get(task_meta_index)?;
     debug_assert!(task_id >= task_meta.task_begin && task_id < task_meta.task_end);
@@ -49,7 +49,7 @@ pub(crate) fn task_assign(
 }
 
 #[derive(Clone, Copy)]
-pub struct ExpertRouting<T> {
+pub struct MoeRouting<T> {
     pub expert_counts: MutPtr<AtomicUsize>,
     pub index_tensor: MutPtr<usize>,
     pub score_tensor: MutPtr<T>,
@@ -60,7 +60,7 @@ pub struct ExpertRouting<T> {
     pub capacity_per_expert: usize,
 }
 
-impl<T> ExpertRouting<T> {
+impl<T> MoeRouting<T> {
     #[inline(always)]
     pub fn expert_offset(&self, expert_id: usize, pos: usize) -> usize {
         expert_id * self.capacity_per_expert + pos
@@ -85,7 +85,7 @@ pub unsafe fn routing_from_dense<T: Copy + Default>(
     indice_ptr: *const bool,
     score_ptr: *const T,
     topk_indices_ptr: *const usize,
-) -> ExpertRouting<T> {
+) -> MoeRouting<T> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::mem_mgr::allocator::AlignedBox;
@@ -125,7 +125,7 @@ pub unsafe fn routing_from_dense<T: Copy + Default>(
         (&*expert_counts.add(e)).store(pos, Ordering::Release);
     }
 
-    ExpertRouting {
+    MoeRouting {
         expert_counts: MutPtr { ptr: expert_counts },
         index_tensor: MutPtr { ptr: index_tensor },
         score_tensor: MutPtr { ptr: score_tensor },
@@ -142,7 +142,7 @@ pub unsafe fn empty_routing<T: Copy + Default>(
     num_experts: usize,
     num_tokens: usize,
     num_topk: usize,
-) -> ExpertRouting<T> {
+) -> MoeRouting<T> {
     use std::sync::atomic::AtomicUsize;
 
     use crate::mem_mgr::allocator::AlignedBox;
@@ -167,7 +167,7 @@ pub unsafe fn empty_routing<T: Copy + Default>(
     let topk_indices = topk_indices_box.as_mut_ptr();
     std::mem::forget(topk_indices_box);
 
-    ExpertRouting {
+    MoeRouting {
         expert_counts: MutPtr { ptr: expert_counts },
         index_tensor: MutPtr { ptr: index_tensor },
         score_tensor: MutPtr { ptr: score_tensor },

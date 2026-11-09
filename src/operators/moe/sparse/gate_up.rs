@@ -1,4 +1,4 @@
-// === operators/expert/sparse_expert/expert_gate_up.rs ===
+// === operators/moe/sparse/gate_up.rs ===
 #![allow(non_snake_case)]
 
 use std::f16;
@@ -8,7 +8,8 @@ use std::sync::atomic::Ordering;
 
 use crate::kernel::common::matmul_params::MatMulParams;
 
-use crate::operators::expert::expert_routing::{ExpertRouting, ExpertTaskMeta};
+use crate::operators::moe::routing::MoeRouting;
+use crate::operators::moe::MoeTaskMeta;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
 use std::arch::x86_64::{
@@ -32,7 +33,7 @@ use std::arch::x86_64::{
 
 /// Micro-kernel interface of the sparse experts gate/up projection fused with SiLU.
 /// sparse expert gate/up 投影（融合 SiLU）的微内核接口。
-pub trait ExpertsGateUpTrait<T> {
+pub trait SparseGateUpTrait<T> {
     fn compute1(
         &self,
         a_tile: *const T,
@@ -82,7 +83,7 @@ pub trait ExpertsGateUpTrait<T> {
 }
 
 #[derive(Clone)]
-pub struct ExpertGateUp<T> {
+pub struct SparseGateUp<T> {
     pub input_ptr: ConstPtr<T>, // Input hidden states: [B,H]. 输入 hidden states。
 
     // Gate/up weights are expected in NT layout: [E][I x H], row stride = H.
@@ -90,7 +91,7 @@ pub struct ExpertGateUp<T> {
     pub gate_nt_ptr: ConstPtr<T>, // Gate weight NT: [E,I,H]. gate 权重 NT 布局。
     pub up_nt_ptr: ConstPtr<T>,   // Up weight NT: [E,I,H]. up 权重 NT 布局。
 
-    pub routing: ExpertRouting<T>,
+    pub routing: MoeRouting<T>,
 
     pub output_ptr: MutPtr<T>, // Nonlinear output: [E,B,I]. 非线性输出。
 
@@ -128,7 +129,7 @@ pub struct ExpertGateUp<T> {
 
     // Task-space buffers, one slice per thread. run() reuses them without allocation.
     // task 空间缓存，每个线程一份；run() 中只复用，不动态分配。
-    task_meta_pool: Box<[ExpertTaskMeta]>,
+    task_meta_pool: Box<[MoeTaskMeta]>,
     task_meta_stride: usize, // num_experts
 
     // Transposed weights are owned by the caller; this operator only keeps pointers.
@@ -138,7 +139,7 @@ pub struct ExpertGateUp<T> {
     _marker: PhantomData<T>,
 }
 
-impl<T> ExpertGateUp<T>
+impl<T> SparseGateUp<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default,
 {
@@ -146,7 +147,7 @@ where
         input_ptr: *const T,   // Input hidden states: [B,H]. 输入 hidden states。
         gate_nt_ptr: *const T, // W_gate_nt[E,I,H], row-major per expert. gate 权重 NT。
         up_nt_ptr: *const T,   // W_up_nt[E,I,H], row-major per expert. up 权重 NT。
-        routing: ExpertRouting<T>,
+        routing: MoeRouting<T>,
         output_ptr: *mut T, // Nonlinear output: [E,B,I]. 非线性输出。
         batch: usize,
         inter: usize,
@@ -213,7 +214,7 @@ where
         let idx_buf_pool = vec![0usize; threads * token_block_rows].into_boxed_slice();
         let task_meta_stride = num_experts;
         let task_meta_pool =
-            vec![ExpertTaskMeta::default(); threads * task_meta_stride].into_boxed_slice();
+            vec![MoeTaskMeta::default(); threads * task_meta_stride].into_boxed_slice();
 
         Self {
             input_ptr: ConstPtr { ptr: input_ptr },
@@ -236,7 +237,7 @@ where
             hidden,
             num_experts,
             decode_only_flag,
-            compact_output: crate::operators::expert::expert_routing::compact_moe_enabled(),
+            compact_output: crate::operators::moe::routing::compact_moe_enabled(),
 
             packed_panel_stride,
             acc_stride,
@@ -377,11 +378,11 @@ where
         batch_size: usize,
         token_block_rows: usize,
         output_column_tile_count: usize,
-    ) -> (&[ExpertTaskMeta], usize) {
+    ) -> (&[MoeTaskMeta], usize) {
         let expert_tasks_ptr =
             self.task_meta_pool
                 .as_ptr()
-                .wrapping_add(thread_id * self.task_meta_stride) as *mut ExpertTaskMeta;
+                .wrapping_add(thread_id * self.task_meta_stride) as *mut MoeTaskMeta;
         let mut expert_task_count = 0usize;
         let mut routed_row_count = 0usize;
         let mut total_tasks = 0usize;
@@ -397,7 +398,7 @@ where
 
                 let token_tile_count = routed_token_count.div_ceil(token_block_rows);
                 let task_count = token_tile_count * output_column_tile_count;
-                *expert_tasks_ptr.add(expert_task_count) = ExpertTaskMeta {
+                *expert_tasks_ptr.add(expert_task_count) = MoeTaskMeta {
                     expert_id,
                     token_begin: routed_row_count,
                     sequence_length: routed_token_count,
@@ -618,10 +619,10 @@ where
     }
 }
 
-/* -------------------- ExpertSiluTrait default implementation -------------------- */
-/* -------------------- ExpertSiluTrait 默认实现 -------------------- */
+/* -------------------- SparseGateUpTrait default implementation -------------------- */
+/* -------------------- SparseGateUpTrait 默认实现 -------------------- */
 
-impl<T> ExpertsGateUpTrait<T> for ExpertGateUp<T>
+impl<T> SparseGateUpTrait<T> for SparseGateUp<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default,
 {
@@ -736,7 +737,7 @@ where
 /* -------------------- f16 specialization: AVX-512 FP16 -------------------- */
 /* -------------------- f16 特化实现：AVX-512 FP16 -------------------- */
 
-impl ExpertsGateUpTrait<f16> for ExpertGateUp<f16> {
+impl SparseGateUpTrait<f16> for SparseGateUp<f16> {
     fn compute1(
         &self,
         a_tile: *const f16,
@@ -1013,11 +1014,11 @@ mod tests {
         num_experts: usize,
         batch: usize,
         indice: &[bool],
-    ) -> ExpertRouting<f16> {
+    ) -> MoeRouting<f16> {
         let scores = vec![1.0f16; num_experts * batch];
         let topk = vec![0usize; batch];
         unsafe {
-            crate::operators::expert::expert_routing::routing_from_dense(
+            crate::operators::moe::routing::routing_from_dense(
                 num_experts,
                 batch,
                 1,
@@ -1084,7 +1085,7 @@ mod tests {
         out
     }
 
-    fn run_all_threads(runner: &ExpertGateUp<f16>, batch: usize, cpu_num: usize) {
+    fn run_all_threads(runner: &SparseGateUp<f16>, batch: usize, cpu_num: usize) {
         for tid in 0..cpu_num {
             runner.run(batch, 0, batch, batch, cpu_num, tid);
         }
@@ -1136,7 +1137,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            ExpertGateUp::<f16>::new(
+            SparseGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1227,7 +1228,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            ExpertGateUp::<f16>::new(
+            SparseGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1316,7 +1317,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            ExpertGateUp::<f16>::new(
+            SparseGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1409,7 +1410,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            ExpertGateUp::<f16>::new(
+            SparseGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1502,7 +1503,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            ExpertGateUp::<f16>::new(
+            SparseGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1587,7 +1588,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            ExpertGateUp::<f16>::new(
+            SparseGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1670,7 +1671,7 @@ mod tests {
         let mut output = vec![0.0 as f16; num_experts * batch * inter];
 
         unsafe {
-            let op = ExpertGateUp::new(
+            let op = SparseGateUp::new(
                 input.as_ptr(),
                 gate_weights_nt.as_ptr(),
                 up_weights_nt.as_ptr(),
@@ -1827,7 +1828,7 @@ mod tests {
         let mut out = vec![0.0f16; E * B_CAP * I];
 
         let op = unsafe {
-            ExpertGateUp::<f16>::new(
+            SparseGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1925,7 +1926,7 @@ mod tests {
         let mut out = vec![0.0f16; E * B_CAP * I];
 
         let runner = unsafe {
-            ExpertGateUp::<f16>::new(
+            SparseGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -2035,7 +2036,7 @@ mod tests {
         let mut output = vec![0.0 as f16; num_experts * batch * inter];
 
         unsafe {
-            let op = ExpertGateUp::new(
+            let op = SparseGateUp::new(
                 input.as_ptr(),
                 gate_weights_nt.as_ptr(),
                 up_weights_nt.as_ptr(),

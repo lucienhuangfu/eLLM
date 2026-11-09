@@ -43,7 +43,7 @@ Modules compose the graph exclusively through `Tensor` builder methods; each cal
 |------|---------|
 | `tensor/ops.rs` | `add`, `silu_mul`, `sigmoid_mul`, `add_rms`, `sigmoid`, `rms`, `lookup_rms` (assoc.), `view`, `lift_vector` |
 | `tensor/matmul.rs` | `matmul`, `matmul_add`, `matmul3`, `attention`, `matmul_local_topk` |
-| `tensor/moe.rs` | `experts_matmul_silu_mul_matmul`, `experts_matmul_mul`, `experts_merge_add`, `softmax_norm`, `sigmoid_gate`, `topk_norm`, `topk_softmax` |
+| `tensor/moe.rs` | `sparse_gate_up`, `sparse_down`, `sparse_merge_add` (routed-only), `moe_mlp_fused`, `moe_merge_add_fused` (shared+routed fused), `softmax_norm`, `sigmoid_gate`, `topk_norm`, `topk_softmax` |
 | `tensor/linear_attention.rs` | `fused_gated_delta_rule` |
 
 Common arguments: `MatMulParams` (tiling, from `crate::kernel::common::matmul_params`), `decode_only_flag: bool`, and a `tensor_name: String` built from `self.scope_name`. If the needed op does not exist, create it with the `create_operator` skill first, then wire its Tensor API method.
@@ -63,7 +63,7 @@ pub fn forward(&self, hidden_states: &Tensor<T>, residual: &Tensor<T>,
 }
 ```
 
-`DenseMlp::forward` is the canonical reference; `SparseMoe::forward` shows router-output (`ExpertRouting<T>`) threading. Honor `decode_only_flag` (pass it through; call `lift_vector()` on decode-side activations where the reference modules do).
+`DenseMlp::forward` is the canonical reference; `SparseMoe::forward` shows router-output (`MoeRouting<T>`) threading. Honor `decode_only_flag` (pass it through; call `lift_vector()` on decode-side activations where the reference modules do).
 
 ## On Request: DecoderLayer Wiring
 

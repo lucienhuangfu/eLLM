@@ -1,6 +1,6 @@
 use crate::mem_mgr::mem_pool::GlobalMemPool;
 use crate::num_traits::{Exp, NegInfinity, Sigmoid, Sqrt};
-use crate::operators::expert::expert_routing::ExpertRouting;
+use crate::operators::moe::routing::MoeRouting;
 use crate::tensor::{GlobalOperatorQueue, Tensor};
 use std::ops::{AddAssign, Neg, Sub};
 
@@ -58,7 +58,7 @@ where
         &self,
         hidden_states: &Tensor<T>,
         decode_only_flag: bool,
-    ) -> ExpertRouting<T> {
+    ) -> MoeRouting<T> {
         let gate_output = hidden_states.sigmoid_gate(
             &self.gate_weight,
             self.gate_bias.as_ref(),

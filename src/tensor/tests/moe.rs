@@ -1,11 +1,11 @@
 use super::common::*;
 use super::*;
-// ExpertGateUp / ExpertDown / ExpertMergeAdd
+// SparseGateUp / SparseDown / SparseMergeAdd
 // weights now NT: [E, I, H] and [E, H, Hmid] respectively
 // ============================================================
 
 /// reference: out[e,b,i] = silu(sum_k a[b,k]*w_gate_nt[e,i,k]) * (sum_k a[b,k]*w_up_nt[e,i,k])
-fn ref_experts_silu_f32(
+fn ref_sparse_gate_up_f32(
     a: &[f16],                  // [B,H]
     w_gate_nt: &[f16],          // [E,I,H] row-major
     w_up_nt: &[f16],            // [E,I,H]
@@ -95,7 +95,7 @@ fn ref_down_f32(
 }
 
 #[test]
-fn test_experts_matmul_silu_f16_tensor_api() {
+fn test_sparse_gate_up_f16_tensor_api() {
     if !std::arch::is_x86_feature_detected!("avx512fp16") {
         println!("AVX512FP16 not supported, skipping test.");
         return;
@@ -195,7 +195,7 @@ fn test_experts_matmul_silu_f16_tensor_api() {
         b_row_step_micro: 32,
     };
 
-    let out = input.experts_matmul_silu_mul_matmul(
+    let out = input.sparse_gate_up(
         &gate_w,
         &up_w,
         routing,
@@ -205,7 +205,7 @@ fn test_experts_matmul_silu_f16_tensor_api() {
     );
 
     assert_eq!(out.shape, vec![num_experts, batch_size, inter]);
-    let op = take_single_f16_operator(|op| matches!(op, Operator::ExpertGateUp(_)));
+    let op = take_single_f16_operator(|op| matches!(op, Operator::SparseGateUp(_)));
 
     let thread_num = avail_threads();
     run_operator_all_threads(&op, b, 0, thread_num);
@@ -255,7 +255,7 @@ fn test_experts_matmul_silu_f16_tensor_api() {
 }
 
 #[test]
-fn test_experts_matmul_down_f16_tensor_api() {
+fn test_sparse_down_f16_tensor_api() {
     if !std::arch::is_x86_feature_detected!("avx512fp16") {
         println!("AVX512FP16 not supported, skipping test.");
         return;
@@ -366,7 +366,7 @@ fn test_experts_matmul_down_f16_tensor_api() {
         b_row_step_micro: 32,
     };
 
-    let out = x.experts_matmul_mul(
+    let out = x.sparse_down(
         &down_w,
         unsafe {
             routing_from_dense(
@@ -385,7 +385,7 @@ fn test_experts_matmul_down_f16_tensor_api() {
     );
 
     assert_eq!(out.shape, vec![batch_size, num_experts_per_tok, hidden]);
-    let op = take_single_f16_operator(|op| matches!(op, Operator::ExpertDown(_)));
+    let op = take_single_f16_operator(|op| matches!(op, Operator::SparseDown(_)));
 
     // ✅ IMPORTANT: down does out += acc * factor, so zero out first
     let out_len = b * num_experts_per_tok * hidden;
@@ -426,7 +426,7 @@ fn test_experts_matmul_down_f16_tensor_api() {
 }
 
 #[test]
-fn test_experts_merge_add_f16_tensor_api_k2_slot1_zero() {
+fn test_sparse_merge_add_f16_tensor_api_k2_slot1_zero() {
     if !std::arch::is_x86_feature_detected!("avx512fp16") {
         println!("AVX512FP16 not supported, skipping test.");
         return;
@@ -523,17 +523,17 @@ fn test_experts_merge_add_f16_tensor_api_k2_slot1_zero() {
     }
 
     // build via Tensor API
-    let out = input.experts_merge_add(
+    let out = input.sparse_merge_add(
         &residual,
         routing,
         false,
-        "model.layers.0.experts_merge_add".to_string(),
+        "model.layers.0.sparse_merge_add".to_string(),
     );
 
     assert_eq!(out.shape, vec![batch_size, hidden]);
-    let op = take_single_f16_operator(|op| matches!(op, Operator::ExpertMergeAdd(_)));
+    let op = take_single_f16_operator(|op| matches!(op, Operator::SparseMergeAdd(_)));
     match &op {
-        Operator::ExpertMergeAdd(operator) => {
+        Operator::SparseMergeAdd(operator) => {
             assert_eq!(operator.num_experts, num_experts);
             assert_eq!(operator.batch_size, batch_size);
         }

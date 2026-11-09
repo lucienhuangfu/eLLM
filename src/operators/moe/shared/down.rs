@@ -1,4 +1,4 @@
-// === operators/expert/shared_expert/shared_expert_down.rs ===
+// === operators/moe/shared/down.rs ===
 #![allow(non_snake_case)]
 
 use std::marker::PhantomData;
@@ -6,7 +6,7 @@ use std::ops::{Add, Mul};
 use std::sync::atomic::Ordering;
 
 use crate::operators::assign::assign;
-use crate::operators::expert::expert_routing::ExpertRouting;
+use crate::operators::moe::routing::MoeRouting;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 
 // Variable naming used in this operator:
@@ -35,8 +35,8 @@ use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 ///   shared  down [H,Is]  stride Is.
 /// Compute is plain scalar Rust; no f16 / AVX-512 specialization yet.
 #[derive(Clone)]
-pub struct SharedExpertDown<T> {
-    // Nonlin inputs (from SharedExpertGateUp).
+pub struct SharedDown<T> {
+    // Nonlin inputs (from SharedGateUp).
     pub routed_nonlin_ptr: ConstPtr<T>, // compact [total_routes_cap, I].
     pub shared_nonlin_ptr: ConstPtr<T>, // [B, Is].
 
@@ -44,7 +44,7 @@ pub struct SharedExpertDown<T> {
     pub down_nt_ptr: ConstPtr<T>,        // routed [E,H,I]
     pub shared_down_nt_ptr: ConstPtr<T>, // shared [H,Is]
 
-    pub routing: ExpertRouting<T>,
+    pub routing: MoeRouting<T>,
 
     // Final outputs.
     pub routed_output_ptr: MutPtr<T>, // [B,K,H].
@@ -67,7 +67,7 @@ pub struct SharedExpertDown<T> {
     _marker: PhantomData<T>,
 }
 
-impl<T> SharedExpertDown<T>
+impl<T> SharedDown<T>
 where
     T: Copy + Default,
 {
@@ -77,7 +77,7 @@ where
         shared_nonlin_ptr: *const T,  // [B, Is]
         down_nt_ptr: *const T,        // [E,H,I] NT
         shared_down_nt_ptr: *const T, // [H,Is] NT
-        routing: ExpertRouting<T>,
+        routing: MoeRouting<T>,
         routed_output_ptr: *mut T, // [B,K,H]
         shared_output_ptr: *mut T, // [B,H]
         batch: usize,
@@ -136,7 +136,7 @@ where
     }
 }
 
-impl<T> SharedExpertDown<T>
+impl<T> SharedDown<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default,
 {
@@ -296,7 +296,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::operators::expert::expert_routing::routing_from_dense;
+    use crate::operators::moe::routing::routing_from_dense;
 
     const B: usize = 5;
     const H: usize = 16;
@@ -374,7 +374,7 @@ mod tests {
         unsafe {
             let routing =
                 routing_from_dense(E, B, KTOP, indice.as_ptr(), score.as_ptr(), topk.as_ptr());
-            let op = SharedExpertDown::<f32>::new(
+            let op = SharedDown::<f32>::new(
                 routed_nonlin.as_ptr(),
                 shared_nonlin.as_ptr(),
                 down_nt.as_ptr(),
@@ -476,7 +476,7 @@ mod tests {
         unsafe {
             let routing =
                 routing_from_dense(E, B, KTOP, indice.as_ptr(), score.as_ptr(), topk.as_ptr());
-            let op = SharedExpertDown::<f32>::new(
+            let op = SharedDown::<f32>::new(
                 routed_nonlin.as_ptr(),
                 shared_nonlin.as_ptr(),
                 down_nt.as_ptr(),

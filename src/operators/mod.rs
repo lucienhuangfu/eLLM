@@ -14,45 +14,7 @@ pub mod elementwise {
     pub mod traits;
 }
 
-pub mod expert {
-    pub mod sparse_expert {
-        pub mod expert_down;
-        pub mod expert_gate_up;
-        pub mod expert_merge_add;
-
-        pub use expert_down::ExpertDown;
-        pub use expert_gate_up::ExpertGateUp;
-        pub use expert_merge_add::ExpertMergeAdd;
-    }
-
-    pub mod shared_expert {
-        pub mod shared_expert_down;
-        pub mod shared_expert_gate_up;
-        pub mod shared_expert_merge_add;
-
-        pub use shared_expert_down::SharedExpertDown;
-        pub use shared_expert_gate_up::SharedExpertGateUp;
-        pub use shared_expert_merge_add::SharedExpertMergeAdd;
-    }
-
-    pub mod expert_routing;
-    pub mod expert_softmax_norm;
-    pub mod expert_topk_norm;
-
-    pub use expert_softmax_norm::ExpertSoftmaxNorm;
-    pub use shared_expert::SharedExpertDown;
-    pub use shared_expert::SharedExpertGateUp;
-    pub use shared_expert::SharedExpertMergeAdd;
-    pub use sparse_expert::ExpertDown;
-    pub use sparse_expert::ExpertGateUp;
-    pub use sparse_expert::ExpertMergeAdd;
-}
-
-pub mod expert_imports {
-    pub use super::expert::sparse_expert::expert_down::ExpertDown;
-    pub use super::expert::sparse_expert::expert_gate_up::ExpertGateUp;
-    pub use super::expert::sparse_expert::expert_merge_add::ExpertMergeAdd;
-}
+pub mod moe;
 
 pub mod linear {
     pub use super::attention::full_attention::GatedAttention;
@@ -85,10 +47,10 @@ pub mod testing {
 }
 
 pub mod routing {
-    pub use super::expert::expert_softmax_norm::ExpertSoftmaxNorm;
-    pub use super::expert::expert_topk_norm::ExpertTopkNorm;
     pub use super::matmul::matmul_sigmoid::MatMulSigmoid;
     pub use super::matmul::matmul_topk::MatMulTopK;
+    pub use super::moe::softmax_norm::MoeSoftmaxNorm;
+    pub use super::moe::topk_norm::MoeTopkNorm;
     pub use super::softmax::SampleTokens;
     pub use super::softmax::TopKSoftmax;
 }

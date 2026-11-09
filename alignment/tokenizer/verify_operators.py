@@ -9,10 +9,10 @@
   Op4: MatMulAdd = O 投影 + residual add
   Op5: RMSMap = post-attention RMS norm
   Op6: MatMul (gate) = router gate 线性层
-  Op7: ExpertsSoftmaxNorm = softmax + topk + normalize
-  Op8: ExpertsMatMulSilu = fused SiLU(gate) * up (融合算子)
-  Op9: ExpertsMatMulDown = down projection per expert
-  Op10: ExpertsMergeAdd = merge + residual add
+  Op7: MoeSoftmaxNorm = softmax + topk + normalize
+  Op8: SparseGateUp = fused SiLU(gate) * up (融合算子)
+  Op9: SparseDown = down projection per expert
+  Op10: SparseMergeAdd = merge + residual add
 
 对于每个算子：
 - 输入 = HF 的对应中间结果
@@ -128,8 +128,8 @@ w = torch.tensor(gate_w, dtype=torch.float16)
 manual_logits_f16 = (x @ w.T).numpy().astype(np.float32)
 compare("gate matmul 重算(f16)", rust_logits, manual_logits_f16)
 
-# ===== Op7: ExpertsSoftmaxNorm = softmax + topk + normalize =====
-print("\n--- Op7: ExpertsSoftmaxNorm = softmax + topk + normalize ---")
+# ===== Op7: MoeSoftmaxNorm = softmax + topk + normalize =====
+print("\n--- Op7: MoeSoftmaxNorm = softmax + topk + normalize ---")
 rust_weights = read_f16_bin(f"{DUMP_DIR}/rust_layer00_routing_weights.bin", [TOKEN_COUNT, NUM_TOPK])
 hf_routing_weights = np.load(f"{DUMP_DIR}/hf_layer00_routing_weights.npy")
 rust_experts = read_usize_bin(f"{DUMP_DIR}/rust_layer00_selected_experts.bin", [TOKEN_COUNT, NUM_TOPK])
@@ -183,8 +183,8 @@ compare("HF logits + f16 router weights", hf_weights_f16_sim, rust_weights)
 n_diff2 = (hf_experts_f16_sim != rust_experts).sum()
 print(f"  HF logits + f16 router vs Rust experts: {n_diff2}/{TOKEN_COUNT * NUM_TOPK} differ")
 
-# ===== Op8-10: Expert 计算链路验证 =====
-print("\n--- Op8-10: Expert 计算链路 (SiluGateUp → DownProj → MergeAdd) ---")
+# ===== Op8-10: MoE 专家计算链路验证 =====
+print("\n--- Op8-10: MoE 计算链路 (SparseGateUp → SparseDown → SparseMergeAdd) ---")
 print("  注意: Rust 和 HF 可能选了不同 experts，无法直接逐 expert 对比")
 print("  改为验证: 相同输入+相同 routing → 输出是否一致")
 
@@ -259,9 +259,9 @@ Op2-3 (MatMul3 + Attention): 融合算子，无法拆分验证，但 f16 误差�
 Op4 (MatMulAdd): attention residual max_err=0.009，f16 合理范围 ✓
 Op5 (RMSMap): post-attn norm 与 f16 重算一致，实现正确 ✓
 Op6 (MatMul gate): router logits 与 f16 重算一致，实现正确 ✓
-Op7 (ExpertsSoftmaxNorm): f16 softmax+topk 与 HF f32 有微小差异(topk 排序)
+Op7 (MoeSoftmaxNorm): f16 softmax+topk 与 HF f32 有微小差异(topk 排序)
      使用相同输入+相同算法(f16)时，Rust 和 HF 结果一致 ✓
-Op8-10 (Expert计算): 无法直接对比(选不同 experts)，但：
+Op8-10 (MoE 专家计算): 无法直接对比(选不同 experts)，但：
      - 手动用相同 routing 计算 → 结果一致 ✓
      - Rust experts 和 HF experts 差异来自 Op7 的 f16/f32 精度差
 """)

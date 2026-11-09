@@ -1,8 +1,8 @@
 pub(super) use crate::kernel::common::matmul_params::MatMulParams;
 pub(super) use crate::mem_mgr::allocator::AlignedBox;
 pub(super) use crate::mem_mgr::mem_pool::GlobalMemPool;
-pub(super) use crate::operators::expert::expert_routing::routing_from_dense;
 pub(super) use crate::operators::linear::{MatMul, MatMulAdd};
+pub(super) use crate::operators::moe::routing::routing_from_dense;
 pub(super) use crate::operators::operator::Operator;
 pub(super) use crate::runtime::SequenceSlice;
 pub(super) use crate::runtime::{Phase, SlotState};
@@ -18,7 +18,7 @@ pub(super) use std::time::Instant;
 pub(super) use tokio::sync::Notify;
 
 mod common;
-mod expert;
 mod matmul;
+mod moe;
 mod performance;
 mod topk_softmax;

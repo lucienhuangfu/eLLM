@@ -26,7 +26,7 @@ Use simple input-to-output matching.
 Rust may implement fused operators for performance optimization, while HuggingFace/Python will typically implement them as separate operators. Examples of fused operators in the codebase:
 - `SiluMulZipMap`: fused SiLU + multiply
 - `MatMulSigmoid`: fused MatMul + Sigmoid
-- `ExpertsMatMulSilu`: fused experts MatMul + SiLU
+- `SparseGateUp`: fused routed-expert MatMul + SiLU (and the fused `SharedGateUp` variant)
 - `AddRMSZipMap`: fused add + RMS norm
 
 When aligning fused operators:

@@ -144,7 +144,7 @@ where
         // present, the dense shared branch (Phase A). The intermediate never leaves scratch.
         // 单个融合 MLP 算子：routed（Phase B）+ 稠密 shared（Phase A，若有）的 gate/up + SiLU + down，
         // 中间激活不落 scratch 之外。
-        let (routed, shared) = hidden_states.experts_mlp_fused(
+        let (routed, shared) = hidden_states.moe_mlp_fused(
             &self.experts_gate_weight,
             &self.experts_up_weight,
             &self.experts_down_weight,
@@ -164,7 +164,7 @@ where
         // term. No routed/shared branch (核心思路 #1: 单一融合路径).
         // 单一融合 merge 节点，两种形态共用：`shared_intermediate_size == 0` 时 shared 权重为
         // `None`，算子跳过带门控的 shared 项。不分 routed/shared 双路径。
-        routed.experts_merge_add_fused(
+        routed.moe_merge_add_fused(
             residual,
             if self.shared_down_weight.is_some() {
                 Some(&shared)

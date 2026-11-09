@@ -1,9 +1,10 @@
-// === operators/expert/sparse_expert/expert_down.rs ===
+// === operators/moe/sparse/down.rs ===
 #![allow(non_snake_case)]
 
 use crate::kernel;
 use crate::kernel::common::matmul_params::MatMulParams;
-use crate::operators::expert::expert_routing::{ExpertRouting, ExpertTaskMeta};
+use crate::operators::moe::routing::MoeRouting;
+use crate::operators::moe::MoeTaskMeta;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 use std::f16;
 use std::marker::PhantomData;
@@ -27,7 +28,7 @@ use std::sync::atomic::Ordering;
 
 /// Micro-kernel interface of the sparse experts down projection.
 /// sparse expert down 投影的微内核接口。
-pub trait ExpertsDownTrait<T> {
+pub trait SparseDownTrait<T> {
     fn compute1(&self, a_tile: *const T, b_panel: *const T, acc: *mut T);
 
     fn compute1_single(&self, input_row: *const T, b_panel: *const T, acc: *mut T, kc: usize);
@@ -82,11 +83,11 @@ pub trait ExpertsDownTrait<T> {
 /// This operator does not add residual.
 /// 该算子不做 residual 累加。
 #[derive(Clone)]
-pub struct ExpertDown<T> {
+pub struct SparseDown<T> {
     pub nonlin_ptr: ConstPtr<T>, // Nonlinear input: [E, B, Hmid]. 非线性输入。
     pub wdown_nt_ptr: ConstPtr<T>, // Down weight NT: [E, H, Hmid]. down 权重 NT 布局。
 
-    pub routing: ExpertRouting<T>,
+    pub routing: MoeRouting<T>,
 
     pub output_ptr: MutPtr<T>, // Token-major output: [B, Ktop, H]. token-major 输出。
 
@@ -122,7 +123,7 @@ pub struct ExpertDown<T> {
     idx_buf_pool: Box<[usize]>,
     idx_stride: usize, // token_block_rows
 
-    task_meta_pool: Box<[ExpertTaskMeta]>,
+    task_meta_pool: Box<[MoeTaskMeta]>,
     task_meta_stride: usize,
     routed_tokens_pool: Box<[u32]>,
     routed_slots_pool: Box<[u8]>,
@@ -130,7 +131,7 @@ pub struct ExpertDown<T> {
     routed_stride: usize,
 }
 
-impl<T> ExpertDown<T>
+impl<T> SparseDown<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default,
 {
@@ -145,7 +146,7 @@ where
     pub unsafe fn new(
         nonlin_ptr: *const T,   // Nonlinear input: [E,B,Hmid]. 非线性输入。
         wdown_nt_ptr: *const T, // Down weight NT: [E,H,Hmid]. down 权重 NT 布局。
-        routing: ExpertRouting<T>,
+        routing: MoeRouting<T>,
         output_ptr: *mut T, // Token-major output: [B,Ktop,H]. token-major 输出。
 
         num_experts: usize,
@@ -194,7 +195,7 @@ where
         let task_meta_stride = num_experts;
         let routed_stride = routing.total_route_capacity();
         let task_meta_pool =
-            vec![ExpertTaskMeta::default(); threads * task_meta_stride].into_boxed_slice();
+            vec![MoeTaskMeta::default(); threads * task_meta_stride].into_boxed_slice();
         assert!(
             num_token <= u32::MAX as usize,
             "MoE token count exceeds u32"
@@ -218,7 +219,7 @@ where
             h,
             num_topk,
             decode_only_flag,
-            compact_input: crate::operators::expert::expert_routing::compact_moe_enabled(),
+            compact_input: crate::operators::moe::routing::compact_moe_enabled(),
 
             params,
             _marker: PhantomData,
@@ -365,11 +366,11 @@ where
         batch_size: usize,
         token_block_rows: usize,
         output_column_tile_count: usize,
-    ) -> (&[ExpertTaskMeta], &[u32], &[u8], &[T], usize) {
+    ) -> (&[MoeTaskMeta], &[u32], &[u8], &[T], usize) {
         let expert_tasks_ptr =
             self.task_meta_pool
                 .as_ptr()
-                .wrapping_add(thread_id * self.task_meta_stride) as *mut ExpertTaskMeta;
+                .wrapping_add(thread_id * self.task_meta_stride) as *mut MoeTaskMeta;
         let routed_tokens_ptr =
             self.routed_tokens_pool
                 .as_ptr()
@@ -423,7 +424,7 @@ where
 
                 let token_tile_count = sequence_length.div_ceil(token_block_rows);
                 let task_count = token_tile_count * output_column_tile_count;
-                *expert_tasks_ptr.add(expert_task_count) = ExpertTaskMeta {
+                *expert_tasks_ptr.add(expert_task_count) = MoeTaskMeta {
                     expert_id,
                     token_begin,
                     sequence_length,
@@ -649,10 +650,10 @@ where
     }
 }
 
-/* ---------------- ExpertDownTrait default implementation ---------------- */
-/* ---------------- ExpertDownTrait 默认实现 ---------------- */
+/* ---------------- SparseDownTrait default implementation ---------------- */
+/* ---------------- SparseDownTrait 默认实现 ---------------- */
 
-impl<T> ExpertsDownTrait<T> for ExpertDown<T>
+impl<T> SparseDownTrait<T> for SparseDown<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default,
 {
@@ -779,7 +780,7 @@ where
 /* ---------------- f16 specialization: AVX-512 FP16 ---------------- */
 /* ---------------- f16 专用实现：AVX-512 FP16 ---------------- */
 
-impl ExpertsDownTrait<f16> for ExpertDown<f16> {
+impl SparseDownTrait<f16> for SparseDown<f16> {
     /// compute1: acc += A_tile * B_panel with the 3x32 micro-kernel.
     /// compute1：使用 3x32 微内核执行 acc += A_tile * B_panel。
     fn compute1(&self, a_tile: *const f16, b_panel: *const f16, acc: *mut f16) {
@@ -1042,9 +1043,9 @@ mod tests {
         indice: &[bool],
         weight: &[f16],
         topk: &[usize],
-    ) -> ExpertRouting<f16> {
+    ) -> MoeRouting<f16> {
         unsafe {
-            crate::operators::expert::expert_routing::routing_from_dense(
+            crate::operators::moe::routing::routing_from_dense(
                 num_experts,
                 num_token,
                 num_topk,
@@ -1175,7 +1176,7 @@ mod tests {
         }
 
         let runner = unsafe {
-            ExpertDown::<f16>::new(
+            SparseDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(),
                 test_routing_from_dense(num_experts, num_token, num_topk, &indice, &weight, &topk),
@@ -1263,7 +1264,7 @@ mod tests {
         }
 
         let runner = unsafe {
-            ExpertDown::<f16>::new(
+            SparseDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(),
                 test_routing_from_dense(num_experts, num_token, num_topk, &indice, &weight, &topk),
@@ -1366,7 +1367,7 @@ mod tests {
         }
 
         let runner = unsafe {
-            ExpertDown::<f16>::new(
+            SparseDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(),
                 test_routing_from_dense(num_experts, num_token, num_topk, &indice, &weight, &topk),
@@ -1476,7 +1477,7 @@ mod tests {
         }
 
         let runner = unsafe {
-            ExpertDown::<f16>::new(
+            SparseDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(),
                 test_routing_from_dense(num_experts, num_token, num_topk, &indice, &weight, &topk),
@@ -1642,7 +1643,7 @@ mod tests {
         // 运行
         // -----------------------
         let runner = unsafe {
-            ExpertDown::<f16>::new(
+            SparseDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(), // 如果你的 new() 现在接受的是 wdown_nt_ptr(已经转置)，那这里要传入转置后的；但你这份代码仍按 K×N 传进来更合理
                 test_routing_from_dense(E, B_CAP, KTOP, &indice, &weight, &topk),
@@ -1765,7 +1766,7 @@ mod tests {
         let mut out = vec![f16_from_f32(0.0); B_CAP * KTOP * H];
 
         let runner = unsafe {
-            ExpertDown::<f16>::new(
+            SparseDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown_nt.as_ptr(), // ✅ 直接传 NT
                 test_routing_from_dense(E, B_CAP, KTOP, &indice, &weight, &topk),
@@ -1883,7 +1884,7 @@ mod tests {
         }
 
         let runner = unsafe {
-            ExpertDown::<f16>::new(
+            SparseDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(),
                 test_routing_from_dense(num_experts, num_token, num_topk, &indice, &weight, &topk),
@@ -1976,7 +1977,7 @@ mod tests {
         }
 
         let runner = unsafe {
-            ExpertDown::<f16>::new(
+            SparseDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(),
                 test_routing_from_dense(num_experts, num_token, num_topk, &indice, &weight, &topk),
@@ -2069,7 +2070,7 @@ mod tests {
         }
 
         let runner = unsafe {
-            ExpertDown::<f16>::new(
+            SparseDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(),
                 test_routing_from_dense(num_experts, num_token, num_topk, &indice, &weight, &topk),

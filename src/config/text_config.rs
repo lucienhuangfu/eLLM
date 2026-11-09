@@ -30,7 +30,7 @@
 //! - `qk_norm_type`（MiniMax，值 `"per_layer"`）：**待接** —— 现层代码只做 per-head。
 //! - `shared_intermediate_size` / `shared_expert_intermediate_size`：共享专家 intermediate
 //!   大小，已接入 `TextConfig::shared_intermediate_size`；`0` 表示无共享专家，
-//!   融合 MLP 算子的 Phase A 自动跳过（见 `operators/expert/shared_expert`）。
+//!   融合 MLP 算子的 Phase A 自动跳过（见 `operators/moe/shared`）。
 //! - `sliding_window` / `use_sliding_window`：滑窗注意力已从本引擎移除，仅保留
 //!   `sliding_window` 字段以接受显式 `null`。
 //! - `image_token_id` / `video_token_id` / `vision_start_token_id` / `vision_end_token_id`

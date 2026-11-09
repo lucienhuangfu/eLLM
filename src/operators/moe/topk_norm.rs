@@ -5,11 +5,11 @@ use std::sync::atomic::Ordering;
 use crate::kernel;
 use crate::mem_mgr::allocator::AlignedBox;
 use crate::operators::assign::assign;
-use crate::operators::expert::expert_routing::ExpertRouting;
+use crate::operators::moe::routing::MoeRouting;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 /// Top-k + normalize micro-kernel interface of the expert router.
 /// expert 路由 top-k + 归一化的微内核接口。
-pub trait ExpertTopkNormTrait<T> {
+pub trait MoeTopkNormTrait<T> {
     fn compute(
         &self,
         ptr1: *const T,
@@ -21,19 +21,19 @@ pub trait ExpertTopkNormTrait<T> {
 }
 
 #[derive(Clone)]
-pub struct ExpertTopkNorm<T> {
+pub struct MoeTopkNorm<T> {
     ptr1: ConstPtr<T>,
     topk_values_ptr: MutPtr<T>,
-    routing: ExpertRouting<T>,
+    routing: MoeRouting<T>,
     num_experts: usize,
     num_topk: usize,
     decode_only_flag: bool,
 }
 
-impl<T: Copy + Default> ExpertTopkNorm<T> {
+impl<T: Copy + Default> MoeTopkNorm<T> {
     pub fn new(
         ptr1: *const T,
-        routing: ExpertRouting<T>,
+        routing: MoeRouting<T>,
         batch_size: usize,
         num_experts: usize,
         num_topk: usize,
@@ -57,7 +57,7 @@ impl<T: Copy + Default> ExpertTopkNorm<T> {
     }
 }
 
-impl<T> ExpertTopkNorm<T>
+impl<T> MoeTopkNorm<T>
 where
     T: Copy + PartialOrd + PartialEq + Default + AddAssign + Div<Output = T>,
 {
@@ -111,7 +111,7 @@ where
     }
 }
 
-impl<T> ExpertTopkNormTrait<T> for ExpertTopkNorm<T>
+impl<T> MoeTopkNormTrait<T> for MoeTopkNorm<T>
 where
     T: Copy + PartialOrd + PartialEq + Default + AddAssign + Div<Output = T>,
 {
@@ -133,7 +133,7 @@ where
     }
 }
 
-impl ExpertTopkNormTrait<f16> for ExpertTopkNorm<f16> {
+impl MoeTopkNormTrait<f16> for MoeTopkNorm<f16> {
     fn compute(
         &self,
         ptr1: *const f16,
@@ -152,7 +152,7 @@ impl ExpertTopkNormTrait<f16> for ExpertTopkNorm<f16> {
     }
 }
 
-impl ExpertTopkNormTrait<f32> for ExpertTopkNorm<f32> {
+impl MoeTopkNormTrait<f32> for MoeTopkNorm<f32> {
     fn compute(
         &self,
         ptr1: *const f32,
