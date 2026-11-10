@@ -1,4 +1,4 @@
-// === operators/moe/shared/merge_add.rs ===
+// === operators/sparse_moe/shared/merge_add.rs ===
 #![allow(non_snake_case)]
 
 use std::marker::PhantomData;
@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use crate::num_traits::Sigmoid;
 
 use crate::operators::assign::assign;
-use crate::operators::moe::routing::MoeRouting;
+use crate::operators::sparse_moe::routing::MoeRouting;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 
 // Variable naming used in this operator:
@@ -250,7 +250,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::operators::moe::routing::empty_routing;
+    use crate::operators::sparse_moe::routing::empty_routing;
 
     #[inline]
     fn sigmoid_f32(x: f32) -> f32 {

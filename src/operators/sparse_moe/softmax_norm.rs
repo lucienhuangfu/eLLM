@@ -7,7 +7,7 @@ use crate::kernel::x86_64;
 use crate::mem_mgr::allocator::AlignedBox;
 use crate::num_traits::{exp::Exp, sqrt::Sqrt};
 use crate::operators::assign::assign;
-use crate::operators::moe::routing::MoeRouting;
+use crate::operators::sparse_moe::routing::MoeRouting;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 use crate::operators::softmax::traits::SoftmaxTrait;
 
@@ -188,7 +188,7 @@ mod test {
         num_tokens: usize,
         num_topk: usize,
     ) -> MoeRouting<T> {
-        unsafe { crate::operators::moe::routing::empty_routing(num_experts, num_tokens, num_topk) }
+        unsafe { crate::operators::sparse_moe::routing::empty_routing(num_experts, num_tokens, num_topk) }
     }
 
     unsafe fn compact_score<T: Copy>(

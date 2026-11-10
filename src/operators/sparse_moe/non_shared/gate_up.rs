@@ -1,4 +1,4 @@
-// === operators/moe/sparse/gate_up.rs ===
+// === operators/sparse_moe/non_shared/gate_up.rs ===
 #![allow(non_snake_case)]
 
 use std::f16;
@@ -8,8 +8,8 @@ use std::sync::atomic::Ordering;
 
 use crate::kernel::common::matmul_params::MatMulParams;
 
-use crate::operators::moe::routing::MoeRouting;
-use crate::operators::moe::MoeTaskMeta;
+use crate::operators::sparse_moe::routing::MoeRouting;
+use crate::operators::sparse_moe::MoeTaskMeta;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
 use std::arch::x86_64::{
@@ -31,9 +31,9 @@ use std::arch::x86_64::{
 // - gate_acc / up_acc：执行 SiLU(gate) * up 前的每线程累加器。
 // - token_offset_in_block：compact routed-token block 内的位置。
 
-/// Micro-kernel interface of the sparse experts gate/up projection fused with SiLU.
-/// sparse expert gate/up 投影（融合 SiLU）的微内核接口。
-pub trait SparseGateUpTrait<T> {
+/// Micro-kernel interface of the non-shared experts gate/up projection fused with SiLU.
+/// non-shared expert gate/up 投影（融合 SiLU）的微内核接口。
+pub trait NonSharedGateUpTrait<T> {
     fn compute1(
         &self,
         a_tile: *const T,
@@ -83,7 +83,7 @@ pub trait SparseGateUpTrait<T> {
 }
 
 #[derive(Clone)]
-pub struct SparseGateUp<T> {
+pub struct NonSharedGateUp<T> {
     pub input_ptr: ConstPtr<T>, // Input hidden states: [B,H]. 输入 hidden states。
 
     // Gate/up weights are expected in NT layout: [E][I x H], row stride = H.
@@ -139,7 +139,7 @@ pub struct SparseGateUp<T> {
     _marker: PhantomData<T>,
 }
 
-impl<T> SparseGateUp<T>
+impl<T> NonSharedGateUp<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default,
 {
@@ -237,7 +237,7 @@ where
             hidden,
             num_experts,
             decode_only_flag,
-            compact_output: crate::operators::moe::routing::compact_moe_enabled(),
+            compact_output: crate::operators::sparse_moe::routing::compact_moe_enabled(),
 
             packed_panel_stride,
             acc_stride,
@@ -619,10 +619,10 @@ where
     }
 }
 
-/* -------------------- SparseGateUpTrait default implementation -------------------- */
-/* -------------------- SparseGateUpTrait 默认实现 -------------------- */
+/* -------------------- NonSharedGateUpTrait default implementation -------------------- */
+/* -------------------- NonSharedGateUpTrait 默认实现 -------------------- */
 
-impl<T> SparseGateUpTrait<T> for SparseGateUp<T>
+impl<T> NonSharedGateUpTrait<T> for NonSharedGateUp<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default,
 {
@@ -737,7 +737,7 @@ where
 /* -------------------- f16 specialization: AVX-512 FP16 -------------------- */
 /* -------------------- f16 特化实现：AVX-512 FP16 -------------------- */
 
-impl SparseGateUpTrait<f16> for SparseGateUp<f16> {
+impl NonSharedGateUpTrait<f16> for NonSharedGateUp<f16> {
     fn compute1(
         &self,
         a_tile: *const f16,
@@ -1018,7 +1018,7 @@ mod tests {
         let scores = vec![1.0f16; num_experts * batch];
         let topk = vec![0usize; batch];
         unsafe {
-            crate::operators::moe::routing::routing_from_dense(
+            crate::operators::sparse_moe::routing::routing_from_dense(
                 num_experts,
                 batch,
                 1,
@@ -1085,7 +1085,7 @@ mod tests {
         out
     }
 
-    fn run_all_threads(runner: &SparseGateUp<f16>, batch: usize, cpu_num: usize) {
+    fn run_all_threads(runner: &NonSharedGateUp<f16>, batch: usize, cpu_num: usize) {
         for tid in 0..cpu_num {
             runner.run(batch, 0, batch, batch, cpu_num, tid);
         }
@@ -1137,7 +1137,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            SparseGateUp::<f16>::new(
+            NonSharedGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1228,7 +1228,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            SparseGateUp::<f16>::new(
+            NonSharedGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1317,7 +1317,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            SparseGateUp::<f16>::new(
+            NonSharedGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1410,7 +1410,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            SparseGateUp::<f16>::new(
+            NonSharedGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1503,7 +1503,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            SparseGateUp::<f16>::new(
+            NonSharedGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1588,7 +1588,7 @@ mod tests {
         let w_up_nt = transpose_expert_kxn_to_nt(&w_up, E, H, I);
 
         let runner = unsafe {
-            SparseGateUp::<f16>::new(
+            NonSharedGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1671,7 +1671,7 @@ mod tests {
         let mut output = vec![0.0 as f16; num_experts * batch * inter];
 
         unsafe {
-            let op = SparseGateUp::new(
+            let op = NonSharedGateUp::new(
                 input.as_ptr(),
                 gate_weights_nt.as_ptr(),
                 up_weights_nt.as_ptr(),
@@ -1828,7 +1828,7 @@ mod tests {
         let mut out = vec![0.0f16; E * B_CAP * I];
 
         let op = unsafe {
-            SparseGateUp::<f16>::new(
+            NonSharedGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -1926,7 +1926,7 @@ mod tests {
         let mut out = vec![0.0f16; E * B_CAP * I];
 
         let runner = unsafe {
-            SparseGateUp::<f16>::new(
+            NonSharedGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(),
                 w_up_nt.as_ptr(),
@@ -2036,7 +2036,7 @@ mod tests {
         let mut output = vec![0.0 as f16; num_experts * batch * inter];
 
         unsafe {
-            let op = SparseGateUp::new(
+            let op = NonSharedGateUp::new(
                 input.as_ptr(),
                 gate_weights_nt.as_ptr(),
                 up_weights_nt.as_ptr(),

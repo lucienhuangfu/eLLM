@@ -1,10 +1,10 @@
-// === operators/moe/sparse/down.rs ===
+// === operators/sparse_moe/non_shared/down.rs ===
 #![allow(non_snake_case)]
 
 use crate::kernel;
 use crate::kernel::common::matmul_params::MatMulParams;
-use crate::operators::moe::routing::MoeRouting;
-use crate::operators::moe::MoeTaskMeta;
+use crate::operators::sparse_moe::routing::MoeRouting;
+use crate::operators::sparse_moe::MoeTaskMeta;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 use std::f16;
 use std::marker::PhantomData;
@@ -26,9 +26,9 @@ use std::sync::atomic::Ordering;
 // - routed_token_begin / token_offset_in_block：compact expert queue 中的位置。
 // - topk_slot：某个 expert route 在 token-major 输出中的 slot。
 
-/// Micro-kernel interface of the sparse experts down projection.
-/// sparse expert down 投影的微内核接口。
-pub trait SparseDownTrait<T> {
+/// Micro-kernel interface of the non-shared experts down projection.
+/// non-shared expert down 投影的微内核接口。
+pub trait NonSharedDownTrait<T> {
     fn compute1(&self, a_tile: *const T, b_panel: *const T, acc: *mut T);
 
     fn compute1_single(&self, input_row: *const T, b_panel: *const T, acc: *mut T, kc: usize);
@@ -83,7 +83,7 @@ pub trait SparseDownTrait<T> {
 /// This operator does not add residual.
 /// 该算子不做 residual 累加。
 #[derive(Clone)]
-pub struct SparseDown<T> {
+pub struct NonSharedDown<T> {
     pub nonlin_ptr: ConstPtr<T>, // Nonlinear input: [E, B, Hmid]. 非线性输入。
     pub wdown_nt_ptr: ConstPtr<T>, // Down weight NT: [E, H, Hmid]. down 权重 NT 布局。
 
@@ -131,7 +131,7 @@ pub struct SparseDown<T> {
     routed_stride: usize,
 }
 
-impl<T> SparseDown<T>
+impl<T> NonSharedDown<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default,
 {
@@ -219,7 +219,7 @@ where
             h,
             num_topk,
             decode_only_flag,
-            compact_input: crate::operators::moe::routing::compact_moe_enabled(),
+            compact_input: crate::operators::sparse_moe::routing::compact_moe_enabled(),
 
             params,
             _marker: PhantomData,
@@ -650,10 +650,10 @@ where
     }
 }
 
-/* ---------------- SparseDownTrait default implementation ---------------- */
-/* ---------------- SparseDownTrait 默认实现 ---------------- */
+/* ---------------- NonSharedDownTrait default implementation ---------------- */
+/* ---------------- NonSharedDownTrait 默认实现 ---------------- */
 
-impl<T> SparseDownTrait<T> for SparseDown<T>
+impl<T> NonSharedDownTrait<T> for NonSharedDown<T>
 where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default,
 {
@@ -780,7 +780,7 @@ where
 /* ---------------- f16 specialization: AVX-512 FP16 ---------------- */
 /* ---------------- f16 专用实现：AVX-512 FP16 ---------------- */
 
-impl SparseDownTrait<f16> for SparseDown<f16> {
+impl NonSharedDownTrait<f16> for NonSharedDown<f16> {
     /// compute1: acc += A_tile * B_panel with the 3x32 micro-kernel.
     /// compute1：使用 3x32 微内核执行 acc += A_tile * B_panel。
     fn compute1(&self, a_tile: *const f16, b_panel: *const f16, acc: *mut f16) {
@@ -1045,7 +1045,7 @@ mod tests {
         topk: &[usize],
     ) -> MoeRouting<f16> {
         unsafe {
-            crate::operators::moe::routing::routing_from_dense(
+            crate::operators::sparse_moe::routing::routing_from_dense(
                 num_experts,
                 num_token,
                 num_topk,
@@ -1176,7 +1176,7 @@ mod tests {
         }
 
         let runner = unsafe {
-            SparseDown::<f16>::new(
+            NonSharedDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(),
                 test_routing_from_dense(num_experts, num_token, num_topk, &indice, &weight, &topk),
@@ -1264,7 +1264,7 @@ mod tests {
         }
 
         let runner = unsafe {
-            SparseDown::<f16>::new(
+            NonSharedDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(),
                 test_routing_from_dense(num_experts, num_token, num_topk, &indice, &weight, &topk),
@@ -1367,7 +1367,7 @@ mod tests {
         }
 
         let runner = unsafe {
-            SparseDown::<f16>::new(
+            NonSharedDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(),
                 test_routing_from_dense(num_experts, num_token, num_topk, &indice, &weight, &topk),
@@ -1477,7 +1477,7 @@ mod tests {
         }
 
         let runner = unsafe {
-            SparseDown::<f16>::new(
+            NonSharedDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(),
                 test_routing_from_dense(num_experts, num_token, num_topk, &indice, &weight, &topk),
@@ -1643,7 +1643,7 @@ mod tests {
         // 运行
         // -----------------------
         let runner = unsafe {
-            SparseDown::<f16>::new(
+            NonSharedDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(), // 如果你的 new() 现在接受的是 wdown_nt_ptr(已经转置)，那这里要传入转置后的；但你这份代码仍按 K×N 传进来更合理
                 test_routing_from_dense(E, B_CAP, KTOP, &indice, &weight, &topk),
@@ -1766,7 +1766,7 @@ mod tests {
         let mut out = vec![f16_from_f32(0.0); B_CAP * KTOP * H];
 
         let runner = unsafe {
-            SparseDown::<f16>::new(
+            NonSharedDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown_nt.as_ptr(), // ✅ 直接传 NT
                 test_routing_from_dense(E, B_CAP, KTOP, &indice, &weight, &topk),
@@ -1884,7 +1884,7 @@ mod tests {
         }
 
         let runner = unsafe {
-            SparseDown::<f16>::new(
+            NonSharedDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(),
                 test_routing_from_dense(num_experts, num_token, num_topk, &indice, &weight, &topk),
@@ -1977,7 +1977,7 @@ mod tests {
         }
 
         let runner = unsafe {
-            SparseDown::<f16>::new(
+            NonSharedDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(),
                 test_routing_from_dense(num_experts, num_token, num_topk, &indice, &weight, &topk),
@@ -2070,7 +2070,7 @@ mod tests {
         }
 
         let runner = unsafe {
-            SparseDown::<f16>::new(
+            NonSharedDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown.as_ptr(),
                 test_routing_from_dense(num_experts, num_token, num_topk, &indice, &weight, &topk),

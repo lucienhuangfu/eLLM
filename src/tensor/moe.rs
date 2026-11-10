@@ -5,9 +5,9 @@ use crate::kernel::common::matmul_params::MatMulParams;
 use crate::mem_mgr::mem_pool::GlobalMemPool;
 use crate::num_traits::NegInfinity;
 use crate::num_traits::{Exp, Sigmoid, Sqrt};
-use crate::operators::moe::routing::{compact_moe_enabled, MoeRouting};
-use crate::operators::moe::{
-    SharedDown, SharedGateUp, SharedMergeAdd, SparseDown, SparseGateUp, SparseMergeAdd,
+use crate::operators::sparse_moe::routing::{compact_moe_enabled, MoeRouting};
+use crate::operators::sparse_moe::{
+    SharedDown, SharedGateUp, SharedMergeAdd, NonSharedDown, NonSharedGateUp, NonSharedMergeAdd,
 };
 use crate::operators::operator::Operator;
 use crate::operators::routing::{MatMulSigmoid, MoeSoftmaxNorm, MoeTopkNorm, TopKSoftmax};
@@ -29,7 +29,7 @@ where
         + GlobalMemPool
         + GlobalOperatorQueue,
 {
-    pub fn sparse_merge_add(
+    pub fn non_shared_merge_add(
         &self,
         residual: &Tensor<T>,
         routing: MoeRouting<T>,
@@ -40,7 +40,7 @@ where
 
         let output_tensor = Self::output_tensor(output_shape, &scope_name);
 
-        let operator = Operator::SparseMergeAdd(SparseMergeAdd::new(
+        let operator = Operator::NonSharedMergeAdd(NonSharedMergeAdd::new(
             self.data,
             residual.data,
             routing,
@@ -58,7 +58,7 @@ where
         output_tensor
     }
 
-    pub fn sparse_down(
+    pub fn non_shared_down(
         &self,
         down_weights: &Tensor<T>,
         routing: MoeRouting<T>,
@@ -74,8 +74,8 @@ where
 
         let output_tensor = Self::output_tensor(output_shape, &scope_name);
 
-        let operator = Operator::SparseDown(unsafe {
-            SparseDown::new(
+        let operator = Operator::NonSharedDown(unsafe {
+            NonSharedDown::new(
                 self.data,
                 down_weights.data,
                 routing,
@@ -96,7 +96,7 @@ where
         output_tensor
     }
 
-    pub fn sparse_gate_up(
+    pub fn non_shared_gate_up(
         &self,
         gate_weights: &Tensor<T>,
         up_weights: &Tensor<T>,
@@ -122,8 +122,8 @@ where
 
         let output_tensor = Self::output_tensor(output_shape, &scope_name);
 
-        let operator = Operator::SparseGateUp(unsafe {
-            SparseGateUp::new(
+        let operator = Operator::NonSharedGateUp(unsafe {
+            NonSharedGateUp::new(
                 self.data,
                 gate_weights.data,
                 up_weights.data,
@@ -142,7 +142,7 @@ where
             )
         });
 
-        // Packed copies live in SparseGateUp; free originals.
+        // Packed copies live in NonSharedGateUp; free originals.
         T::with_global(|pool| {
             pool.remove(&gate_weights.tensor_name);
             pool.remove(&up_weights.tensor_name);

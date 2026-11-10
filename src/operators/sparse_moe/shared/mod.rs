@@ -1,4 +1,4 @@
-// === operators/moe/shared/mod.rs ===
+// === operators/sparse_moe/shared/mod.rs ===
 // Shared+routed fused MoE FFN operators — the production path. Each operator runs
 // Phase A over the dense shared expert and Phase B over the routed experts in one
 // schedule; `shared_intermediate_size == 0` skips Phase A and degenerates to

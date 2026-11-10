@@ -1,4 +1,4 @@
-// === operators/moe/shared/gate_up.rs ===
+// === operators/sparse_moe/shared/gate_up.rs ===
 #![allow(non_snake_case)]
 
 use std::marker::PhantomData;
@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use crate::num_traits::Sigmoid;
 
 use crate::operators::assign::assign;
-use crate::operators::moe::routing::MoeRouting;
+use crate::operators::sparse_moe::routing::MoeRouting;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 
 // Variable naming used in this operator:
@@ -25,7 +25,7 @@ use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 ///
 /// run() executes two phases in a fixed order:
 ///   Phase A (shared, dense): x[b] × shared_gate/up → SiLU·up → SHARED_NONLIN[b, Is].
-///   Phase B (routed, sparse): x[token] × routed_gate/up → SiLU·up → ROUTED_NONLIN[route_idx, I].
+///   Phase B (routed, non-shared): x[token] × routed_gate/up → SiLU·up → ROUTED_NONLIN[route_idx, I].
 /// run() 按固定顺序执行两阶段：
 ///   阶段 A（shared，稠密）：x[b] × shared gate/up → SiLU·up → SHARED_NONLIN[b, Is]。
 ///   阶段 B（routed，稀疏）：x[token] × routed gate/up → SiLU·up → ROUTED_NONLIN[route_idx, I]。
@@ -214,7 +214,7 @@ where
                 }
             }
 
-            /* ---------------- Phase B: routed experts gate/up (sparse) ---------------- */
+            /* ---------------- Phase B: routed experts gate/up (non-shared) ---------------- */
             let gate_nt_base = self.gate_nt_ptr.ptr; // [E,I,H] stride H
             let up_nt_base = self.up_nt_ptr.ptr; // [E,I,H] stride H
             let routed_nonlin_base = self.routed_nonlin_ptr.ptr;
@@ -277,7 +277,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::operators::moe::routing::routing_from_dense;
+    use crate::operators::sparse_moe::routing::routing_from_dense;
 
     #[inline]
     fn silu(x: f32) -> f32 {

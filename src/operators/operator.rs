@@ -16,8 +16,8 @@ use crate::operators::routing::TopKSoftmax;
 use crate::operators::linear::{GatedAttention, MatMul, MatMul3, MatMulAdd};
 // use super::mul::matmul_silu_mul_matmul::MatMulSilu;
 use crate::operators::attention::linear_attention::FusedGatedDeltaRule;
-use crate::operators::moe::{
-    SharedDown, SharedGateUp, SharedMergeAdd, SparseDown, SparseGateUp, SparseMergeAdd,
+use crate::operators::sparse_moe::{
+    SharedDown, SharedGateUp, SharedMergeAdd, NonSharedDown, NonSharedGateUp, NonSharedMergeAdd,
 };
 use crate::operators::movement::HeadLookup;
 use crate::operators::movement::LiftVector;
@@ -42,9 +42,9 @@ pub enum Operator<T>
     AddZipMap(AddZipMap<T>),
     GatedAttention(GatedAttention<T>),
     // ComplexZipMap(ComplexZipMap<T>),
-    SparseDown(SparseDown<T>),
-    SparseGateUp(SparseGateUp<T>),
-    SparseMergeAdd(SparseMergeAdd<T>),
+    NonSharedDown(NonSharedDown<T>),
+    NonSharedGateUp(NonSharedGateUp<T>),
+    NonSharedMergeAdd(NonSharedMergeAdd<T>),
     FusedGatedDeltaRule(FusedGatedDeltaRule<T>),
     SharedMergeAdd(SharedMergeAdd<T>),
     SharedGateUp(SharedGateUp<T>),
@@ -115,7 +115,7 @@ where
                 operator.run(total_size, computing_slices, cpu_num, thread_id);
             }
 
-            Self::SparseDown(operator) => {
+            Self::NonSharedDown(operator) => {
                 operator.run(
                     prefill_size,
                     decode_size,
@@ -126,7 +126,7 @@ where
                 );
             }
 
-            Self::SparseGateUp(operator) => {
+            Self::NonSharedGateUp(operator) => {
                 operator.run(
                     prefill_size,
                     decode_size,
@@ -136,7 +136,7 @@ where
                     thread_id,
                 );
             }
-            Self::SparseMergeAdd(operator) => {
+            Self::NonSharedMergeAdd(operator) => {
                 operator.run(
                     prefill_size,
                     decode_size,
@@ -315,9 +315,9 @@ where
         match self {
             Self::AddZipMap(_) => "AddZipMap",
             Self::GatedAttention(_) => "GatedAttention",
-            Self::SparseDown(_) => "SparseDown",
-            Self::SparseGateUp(_) => "SparseGateUp",
-            Self::SparseMergeAdd(_) => "SparseMergeAdd",
+            Self::NonSharedDown(_) => "NonSharedDown",
+            Self::NonSharedGateUp(_) => "NonSharedGateUp",
+            Self::NonSharedMergeAdd(_) => "NonSharedMergeAdd",
             Self::FusedGatedDeltaRule(_) => "FusedGatedDeltaRule",
             Self::SharedMergeAdd(_) => "SharedMergeAdd",
             Self::SharedGateUp(_) => "SharedGateUp",
@@ -355,7 +355,7 @@ unsafe impl<T> Sync for Operator<T> where T: PartialOrd + Copy {}
 mod test {
     use super::*;
     use crate::kernel::common::matmul_params::MatMulParams;
-    use crate::operators::moe::routing::MoeRouting;
+    use crate::operators::sparse_moe::routing::MoeRouting;
     use crate::operators::send_sync_ptr::SharedMut;
     use crate::runtime::SequenceSlice;
     use crate::runtime::{Phase, Scheduler, SessionMode, SlotManager, SlotState};
@@ -385,7 +385,7 @@ mod test {
         num_tokens: usize,
         num_topk: usize,
     ) -> MoeRouting<T> {
-        unsafe { crate::operators::moe::routing::empty_routing(num_experts, num_tokens, num_topk) }
+        unsafe { crate::operators::sparse_moe::routing::empty_routing(num_experts, num_tokens, num_topk) }
     }
 
     fn dense_routing(
@@ -397,7 +397,7 @@ mod test {
         topk: &[usize],
     ) -> MoeRouting<f16> {
         unsafe {
-            crate::operators::moe::routing::routing_from_dense(
+            crate::operators::sparse_moe::routing::routing_from_dense(
                 num_experts,
                 num_tokens,
                 num_topk,
@@ -2073,7 +2073,7 @@ mod test {
 
     /// reference (NT weights):
     /// out[e,b,i] = silu(sum_k a[b,k]*w_gate_nt[e,i,k]) * (sum_k a[b,k]*w_up_nt[e,i,k])
-    fn ref_sparse_gate_up_f32(
+    fn ref_non_shared_gate_up_f32(
         a: &[f16],                  // [B,H]
         w_gate_nt: &[f16],          // [E,I,H] row-major (NT)
         w_up_nt: &[f16],            // [E,I,H] row-major (NT)
@@ -2135,7 +2135,7 @@ mod test {
 
     #[test]
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_operator_sparse_gate_up_f16_dispatch_single_expert_basic() {
+    fn test_operator_non_shared_gate_up_f16_dispatch_single_expert_basic() {
         use std::f16;
 
         const B: usize = 6;
@@ -2182,7 +2182,7 @@ mod test {
         }
 
         unsafe {
-            let runner = crate::operators::moe::SparseGateUp::<f16>::new(
+            let runner = crate::operators::sparse_moe::NonSharedGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(), // ✅ 传 NT
                 w_up_nt.as_ptr(),   // ✅ 传 NT
@@ -2200,12 +2200,12 @@ mod test {
                 false,
             );
 
-            let op = Operator::SparseGateUp(runner);
+            let op = Operator::NonSharedGateUp(runner);
             run_operator_all_threads(&op, B, cpu_num);
         }
 
         let mut ref_out = vec![0.0f32; E * B * I];
-        ref_sparse_gate_up_f32(
+        ref_non_shared_gate_up_f32(
             &a,
             &w_gate_nt,
             &w_up_nt,
@@ -2238,7 +2238,7 @@ mod test {
 
     #[test]
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_operator_sparse_gate_up_f16_dispatch_multi_expert_sparse_routing_kc_split() {
+    fn test_operator_non_shared_gate_up_f16_dispatch_multi_expert_sparse_routing_kc_split() {
         use std::f16;
 
         const B: usize = 12;
@@ -2291,7 +2291,7 @@ mod test {
         }
 
         unsafe {
-            let runner = crate::operators::moe::SparseGateUp::<f16>::new(
+            let runner = crate::operators::sparse_moe::NonSharedGateUp::<f16>::new(
                 a.as_ptr(),
                 w_gate_nt.as_ptr(), // ✅ NT
                 w_up_nt.as_ptr(),   // ✅ NT
@@ -2309,12 +2309,12 @@ mod test {
                 false,
             );
 
-            let op = Operator::SparseGateUp(runner);
+            let op = Operator::NonSharedGateUp(runner);
             run_operator_all_threads(&op, B, cpu_num);
         }
 
         let mut ref_out = vec![0.0f32; E * B * I];
-        ref_sparse_gate_up_f32(
+        ref_non_shared_gate_up_f32(
             &a,
             &w_gate_nt,
             &w_up_nt,
@@ -2450,7 +2450,7 @@ mod test {
 
     #[test]
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_operator_sparse_down_f16_dispatch_basic_mb_gt_mr() {
+    fn test_operator_non_shared_down_f16_dispatch_basic_mb_gt_mr() {
         if !is_x86_feature_detected!("avx512fp16") {
             eprintln!("skip: avx512fp16 not detected");
             return;
@@ -2525,7 +2525,7 @@ mod test {
         }
 
         unsafe {
-            let runner = crate::operators::moe::SparseDown::<f16>::new(
+            let runner = crate::operators::sparse_moe::NonSharedDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown_nt.as_ptr(), // ✅ NT
                 dense_routing(e, b, ktop, &indice, &weight, &topk),
@@ -2539,7 +2539,7 @@ mod test {
                 false,
             );
 
-            let op = Operator::SparseDown(runner);
+            let op = Operator::NonSharedDown(runner);
             run_operator_all_threads(&op, b, 1);
         }
 
@@ -2575,7 +2575,7 @@ mod test {
 
     #[test]
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-    fn test_operator_sparse_down_f16_dispatch_tail_cols() {
+    fn test_operator_non_shared_down_f16_dispatch_tail_cols() {
         if !is_x86_feature_detected!("avx512fp16") {
             eprintln!("skip: avx512fp16 not detected");
             return;
@@ -2628,7 +2628,7 @@ mod test {
         }
 
         unsafe {
-            let runner = crate::operators::moe::SparseDown::<f16>::new(
+            let runner = crate::operators::sparse_moe::NonSharedDown::<f16>::new(
                 nonlin.as_ptr(),
                 wdown_nt.as_ptr(), // ✅ NT
                 dense_routing(e, b, ktop, &indice, &weight, &topk),
@@ -2642,7 +2642,7 @@ mod test {
                 false,
             );
 
-            let op = Operator::SparseDown(runner);
+            let op = Operator::NonSharedDown(runner);
             run_operator_all_threads(&op, b, 1);
         }
 
@@ -2738,7 +2738,7 @@ mod test {
         }
 
         unsafe {
-            let runner = crate::operators::moe::SparseMergeAdd::<f16>::new(
+            let runner = crate::operators::sparse_moe::NonSharedMergeAdd::<f16>::new(
                 input.as_ptr(),
                 residual.as_ptr(),
                 empty_routing::<f16>(num_experts, num_tokens, k),
@@ -2752,7 +2752,7 @@ mod test {
                 false,
             );
 
-            let op = Operator::SparseMergeAdd(runner);
+            let op = Operator::NonSharedMergeAdd(runner);
             run_operator_all_threads(&op, batch, 1);
         }
 
@@ -2803,7 +2803,7 @@ mod test {
         }
 
         unsafe {
-            let runner = crate::operators::moe::SparseMergeAdd::<f16>::new(
+            let runner = crate::operators::sparse_moe::NonSharedMergeAdd::<f16>::new(
                 input.as_ptr(),
                 residual.as_ptr(),
                 empty_routing::<f16>(num_experts, num_tokens, k),
@@ -2817,7 +2817,7 @@ mod test {
                 false,
             );
 
-            let op = Operator::SparseMergeAdd(runner);
+            let op = Operator::NonSharedMergeAdd(runner);
             run_operator_all_threads(&op, batch, 1);
         }
 
@@ -2878,7 +2878,7 @@ mod test {
         }
 
         unsafe {
-            let runner = crate::operators::moe::SparseMergeAdd::<f16>::new(
+            let runner = crate::operators::sparse_moe::NonSharedMergeAdd::<f16>::new(
                 input.as_ptr(),
                 residual.as_ptr(),
                 routing,
@@ -2892,7 +2892,7 @@ mod test {
                 false,
             );
 
-            let op = Operator::SparseMergeAdd(runner);
+            let op = Operator::NonSharedMergeAdd(runner);
 
             for tid in 0..num_threads {
                 op.run(

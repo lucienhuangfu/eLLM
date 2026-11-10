@@ -1,4 +1,4 @@
-// === operators/moe/shared/down.rs ===
+// === operators/sparse_moe/shared/down.rs ===
 #![allow(non_snake_case)]
 
 use std::marker::PhantomData;
@@ -6,7 +6,7 @@ use std::ops::{Add, Mul};
 use std::sync::atomic::Ordering;
 
 use crate::operators::assign::assign;
-use crate::operators::moe::routing::MoeRouting;
+use crate::operators::sparse_moe::routing::MoeRouting;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 
 // Variable naming used in this operator:
@@ -25,7 +25,7 @@ use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 ///
 /// run() executes two phases in a fixed order:
 ///   Phase A (shared, dense): SHARED_NONLIN[b,Is] × shared_down → SHARED_OUT[b,H].
-///   Phase B (routed, sparse): ROUTED_NONLIN[route_idx,I] × routed_down × score → ROUTED_OUT[token,slot,H].
+///   Phase B (routed, non-shared): ROUTED_NONLIN[route_idx,I] × routed_down × score → ROUTED_OUT[token,slot,H].
 /// run() 按固定顺序执行两阶段：
 ///   阶段 A（shared，稠密）：SHARED_NONLIN × shared_down → SHARED_OUT。
 ///   阶段 B（routed，稀疏）：ROUTED_NONLIN × routed_down × score → ROUTED_OUT。
@@ -237,7 +237,7 @@ where
                 }
             }
 
-            /* ---------------- Phase B: routed experts down (sparse) ---------------- */
+            /* ---------------- Phase B: routed experts down (non-shared) ---------------- */
             let down_nt_base = self.down_nt_ptr.ptr; // [E,H,I] stride I
             let routed_nonlin_base = self.routed_nonlin_ptr.ptr;
             let routed_output_base = self.routed_output_ptr.ptr; // [B,K,H]
@@ -296,7 +296,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::operators::moe::routing::routing_from_dense;
+    use crate::operators::sparse_moe::routing::routing_from_dense;
 
     const B: usize = 5;
     const H: usize = 16;

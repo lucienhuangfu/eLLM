@@ -14,7 +14,7 @@ pub mod elementwise {
     pub mod traits;
 }
 
-pub mod moe;
+pub mod sparse_moe;
 
 pub mod linear {
     pub use super::attention::full_attention::GatedAttention;
@@ -49,8 +49,8 @@ pub mod testing {
 pub mod routing {
     pub use super::matmul::matmul_sigmoid::MatMulSigmoid;
     pub use super::matmul::matmul_topk::MatMulTopK;
-    pub use super::moe::softmax_norm::MoeSoftmaxNorm;
-    pub use super::moe::topk_norm::MoeTopkNorm;
+    pub use super::sparse_moe::softmax_norm::MoeSoftmaxNorm;
+    pub use super::sparse_moe::topk_norm::MoeTopkNorm;
     pub use super::softmax::SampleTokens;
     pub use super::softmax::TopKSoftmax;
 }

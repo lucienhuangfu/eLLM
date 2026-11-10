@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use crate::kernel;
 use crate::mem_mgr::allocator::AlignedBox;
 use crate::operators::assign::assign;
-use crate::operators::moe::routing::MoeRouting;
+use crate::operators::sparse_moe::routing::MoeRouting;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 /// Top-k + normalize micro-kernel interface of the expert router.
 /// expert 路由 top-k + 归一化的微内核接口。
