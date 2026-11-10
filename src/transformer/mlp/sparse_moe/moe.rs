@@ -141,41 +141,33 @@ where
         let routing = self.router.forward(hidden_states, decode_only_flag);
 
         // Single fused MLP operator: gate/up + SiLU + down for routed (Phase B) and, when
-        // present, the dense shared branch (Phase A). The intermediate never leaves scratch.
-        // 单个融合 MLP 算子：routed（Phase B）+ 稠密 shared（Phase A，若有）的 gate/up + SiLU + down，
-        // 中间激活不落 scratch 之外。
-        let (routed, shared) = hidden_states.moe_mlp_fused(
+        // present, the dense shared branch (Phase A). Phase A writes the base (residual + gated
+        // shared) directly into the final output block; gate/residual/input_hidden are consumed here.
+        // 单个融合 MLP 算子：routed（Phase B）+ 稠密 shared（Phase A，若有）的 gate/up + SiLU + down。
+        // Phase A 把基址（residual + 门控 shared）直接写入最终输出块；门控/residual/输入在此消费。
+        let output_scope = format!("{}.output", self.scope_name);
+        let (routed, _output) = hidden_states.moe_mlp_fused(
             &self.experts_gate_weight,
             &self.experts_up_weight,
             &self.experts_down_weight,
             self.shared_gate_weight.as_ref(),
             self.shared_up_weight.as_ref(),
             self.shared_down_weight.as_ref(),
+            self.shared_expert_gate_weight.as_ref(),
+            residual,
             routing,
             self.num_topk,
             self.shared_intermediate_size,
             decode_only_flag,
             format!("{}.experts_mlp_routed.output", self.scope_name),
-            format!("{}.shared_mlp.output", self.scope_name),
+            output_scope.clone(),
         );
 
-        // Single fused merge node for both variants: `shared`/`shared_expert_gate_weight` are
-        // `None` when `shared_intermediate_size == 0`, and the operator skips the gated shared
-        // term. No routed/shared branch (核心思路 #1: 单一融合路径).
-        // 单一融合 merge 节点，两种形态共用：`shared_intermediate_size == 0` 时 shared 权重为
-        // `None`，算子跳过带门控的 shared 项。不分 routed/shared 双路径。
-        routed.moe_merge_add_fused(
-            residual,
-            if self.shared_down_weight.is_some() {
-                Some(&shared)
-            } else {
-                None
-            },
-            self.shared_expert_gate_weight.as_ref(),
-            hidden_states,
-            routing,
-            decode_only_flag,
-            format!("{}.output", self.scope_name),
-        )
+        // Pure routed accumulator: `SharedDown` Phase A already wrote the residual+gated-shared base
+        // into the output block, which is aliased here by the same scope name. Routing-counter reset
+        // now belongs solely to the router (`softmax_norm`/`topk_norm`).
+        // 纯 routed 累加器：`SharedDown` Phase A 已把 residual+门控 shared 基址写入输出块，此处以同名
+        // scope 复用同块。路由计数复位现在仅归属路由器（`softmax_norm`/`topk_norm`）。
+        routed.moe_merge_add_fused(decode_only_flag, output_scope)
     }
 }

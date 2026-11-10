@@ -5,6 +5,7 @@ use std::marker::PhantomData;
 use std::ops::{Add, Mul};
 use std::sync::atomic::Ordering;
 
+use crate::num_traits::Sigmoid;
 use crate::operators::assign::assign;
 use crate::operators::sparse_moe::routing::MoeRouting;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
@@ -24,10 +25,13 @@ use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 /// shared expert 与 routed experts 的 down：nonlin × down GEMM（routed 乘以路由分数）。
 ///
 /// run() executes two phases in a fixed order:
-///   Phase A (shared, dense): SHARED_NONLIN[b,Is] × shared_down → SHARED_OUT[b,H].
+///   Phase A (base): writes the final output block `output[b] = residual[b] +
+///     sigmoid(dot(x[b], shared_gate_weight)) * (shared_nonlin[b] × shared_down)`; when the
+///     shared branch is absent this degenerates to `output[b] = residual[b]`.
 ///   Phase B (routed, non-shared): ROUTED_NONLIN[route_idx,I] × routed_down × score → ROUTED_OUT[token,slot,H].
 /// run() 按固定顺序执行两阶段：
-///   阶段 A（shared，稠密）：SHARED_NONLIN × shared_down → SHARED_OUT。
+///   阶段 A（基址）：向最终输出块写入 `output = residual + sigmoid(dot(x, shared_gate_weight))·(shared_nonlin × shared_down)`；
+///     无 shared 分支时退化为 `output = residual`。
 ///   阶段 B（routed，稀疏）：ROUTED_NONLIN × routed_down × score → ROUTED_OUT。
 ///
 /// Weight layouts (NT, row = output dim, stride = reduction dim):
@@ -44,11 +48,16 @@ pub struct SharedDown<T> {
     pub down_nt_ptr: ConstPtr<T>,        // routed [E,H,I]
     pub shared_down_nt_ptr: ConstPtr<T>, // shared [H,Is]
 
+    // Shared-expert gate + base inputs (moved here from merge).
+    pub input_hidden_ptr: ConstPtr<T>,       // MoE block input x [B,H].
+    pub shared_gate_weight_ptr: ConstPtr<T>, // shared gate weight [H]; null => routed-only.
+    pub residual_ptr: ConstPtr<T>,           // residual rows [B,H].
+
     pub routing: MoeRouting<T>,
 
-    // Final outputs.
+    // Outputs.
     pub routed_output_ptr: MutPtr<T>, // [B,K,H].
-    pub shared_output_ptr: MutPtr<T>, // [B,H].
+    pub output_ptr: MutPtr<T>,        // [B,H] shared base + merge accumulator block.
 
     pub batch: usize,
     pub inter: usize,
@@ -77,9 +86,12 @@ where
         shared_nonlin_ptr: *const T,  // [B, Is]
         down_nt_ptr: *const T,        // [E,H,I] NT
         shared_down_nt_ptr: *const T, // [H,Is] NT
+        input_hidden_ptr: *const T,       // [B,H]
+        shared_gate_weight_ptr: *const T, // [H]
+        residual_ptr: *const T,           // [B,H]
         routing: MoeRouting<T>,
         routed_output_ptr: *mut T, // [B,K,H]
-        shared_output_ptr: *mut T, // [B,H]
+        output_ptr: *mut T,        // [B,H]
         batch: usize,
         inter: usize,
         shared_inter: usize,
@@ -109,13 +121,22 @@ where
             shared_down_nt_ptr: ConstPtr {
                 ptr: shared_down_nt_ptr,
             },
+            input_hidden_ptr: ConstPtr {
+                ptr: input_hidden_ptr,
+            },
+            shared_gate_weight_ptr: ConstPtr {
+                ptr: shared_gate_weight_ptr,
+            },
+            residual_ptr: ConstPtr {
+                ptr: residual_ptr,
+            },
 
             routing,
             routed_output_ptr: MutPtr {
                 ptr: routed_output_ptr,
             },
-            shared_output_ptr: MutPtr {
-                ptr: shared_output_ptr,
+            output_ptr: MutPtr {
+                ptr: output_ptr,
             },
 
             batch,
@@ -138,7 +159,7 @@ where
 
 impl<T> SharedDown<T>
 where
-    T: Copy + Add<Output = T> + Mul<Output = T> + Default,
+    T: Copy + Add<Output = T> + Mul<Output = T> + Default + Sigmoid,
 {
     /// Build the flat routed-route table (token / slot / score) for this thread.
     #[inline]
@@ -212,26 +233,51 @@ where
 
             let hidden = self.hidden;
 
-            /* ---------------- Phase A: shared expert down (dense) ---------------- */
-            if self.shared_inter > 0 {
-                let sdown_nt = self.shared_down_nt_ptr.ptr; // [H,Is] stride Is
-                let shared_nonlin_base = self.shared_nonlin_ptr.ptr;
-                let shared_output_base = self.shared_output_ptr.ptr;
-                let is = self.shared_inter;
+            /* ---------------- Phase A: base = residual (+ gated shared) ---------------- */
+            if let Some((task_begin, task_end)) =
+                assign(active_token_count, thread_num, thread_id)
+            {
+                let output_base = self.output_ptr.ptr;
+                let residual_base = self.residual_ptr.ptr;
+                let shared_active =
+                    self.shared_inter > 0 && !self.shared_gate_weight_ptr.ptr.is_null();
 
-                if let Some((task_begin, task_end)) =
-                    assign(active_token_count, thread_num, thread_id)
-                {
+                if shared_active {
+                    let sdown_nt = self.shared_down_nt_ptr.ptr; // [H,Is] stride Is
+                    let shared_nonlin_base = self.shared_nonlin_ptr.ptr;
+                    let input_hidden_base = self.input_hidden_ptr.ptr;
+                    let gate_w = self.shared_gate_weight_ptr.ptr;
+                    let is = self.shared_inter;
+
                     for token_id in task_begin..task_end {
                         let nonlin_row = shared_nonlin_base.add(token_id * is);
-                        let out_row = shared_output_base.add(token_id * hidden);
+                        let out_row = output_base.add(token_id * hidden);
+                        let res_row = residual_base.add(token_id * hidden);
+                        let x_row = input_hidden_base.add(token_id * hidden);
+
+                        // gate = sigmoid(dot(x[b], shared_gate_weight))
+                        let mut gate_acc = T::default();
+                        for h in 0..hidden {
+                            gate_acc = gate_acc + *x_row.add(h) * *gate_w.add(h);
+                        }
+                        let gate = gate_acc.sigmoid();
+
                         for h in 0..hidden {
                             let down_row = sdown_nt.add(h * is);
                             let mut acc = T::default();
                             for j in 0..is {
                                 acc = acc + *nonlin_row.add(j) * *down_row.add(j);
                             }
-                            *out_row.add(h) = acc;
+                            *out_row.add(h) = *res_row.add(h) + gate * acc;
+                        }
+                    }
+                } else {
+                    // routed-only: base = residual.
+                    for token_id in task_begin..task_end {
+                        let out_row = output_base.add(token_id * hidden);
+                        let res_row = residual_base.add(token_id * hidden);
+                        for h in 0..hidden {
+                            *out_row.add(h) = *res_row.add(h);
                         }
                     }
                 }
@@ -297,6 +343,11 @@ where
 mod tests {
     use super::*;
     use crate::operators::sparse_moe::routing::routing_from_dense;
+
+    #[inline]
+    fn sigmoid_f32(x: f32) -> f32 {
+        1.0 / (1.0 + (-x).exp())
+    }
 
     const B: usize = 5;
     const H: usize = 16;
@@ -368,8 +419,22 @@ mod tests {
             }
         }
 
+        // Base inputs (moved here from merge): residual, input_hidden x, shared gate weight.
+        let mut residual = vec![0.0f32; B * H];
+        let mut input_hidden = vec![0.0f32; B * H];
+        let mut shared_gate_weight = vec![0.0f32; H];
+        for h in 0..H {
+            shared_gate_weight[h] = 0.01 * h as f32 - 0.05;
+        }
+        for b in 0..B {
+            for h in 0..H {
+                residual[b * H + h] = 0.1 * b as f32 + 0.001 * h as f32;
+                input_hidden[b * H + h] = 0.03 * b as f32 + 0.002 * h as f32 - 0.04;
+            }
+        }
+
         let mut routed_out = vec![0.0f32; B * KTOP * H];
-        let mut shared_out = vec![0.0f32; B * H];
+        let mut output = vec![0.0f32; B * H];
 
         unsafe {
             let routing =
@@ -379,9 +444,12 @@ mod tests {
                 shared_nonlin.as_ptr(),
                 down_nt.as_ptr(),
                 sdown_nt.as_ptr(),
+                input_hidden.as_ptr(),
+                shared_gate_weight.as_ptr(),
+                residual.as_ptr(),
                 routing,
                 routed_out.as_mut_ptr(),
-                shared_out.as_mut_ptr(),
+                output.as_mut_ptr(),
                 B,
                 I,
                 IS,
@@ -395,20 +463,26 @@ mod tests {
             }
         }
 
-        // Reference: shared down.
+        // Reference: base = residual + sigmoid(dot(x, gate_w)) * (shared_nonlin × shared_down).
         for b in 0..B {
+            let mut dot = 0.0f32;
+            for h in 0..H {
+                dot += input_hidden[b * H + h] * shared_gate_weight[h];
+            }
+            let gate = sigmoid_f32(dot);
             for h in 0..H {
                 let mut acc = 0.0f32;
                 for j in 0..IS {
                     acc += shared_nonlin[b * IS + j] * sdown_nt[h * IS + j];
                 }
+                let exp = residual[b * H + h] + gate * acc;
                 assert!(
-                    (shared_out[b * H + h] - acc).abs() < 1e-4,
-                    "shared_out mismatch b={} h={} got={} exp={}",
+                    (output[b * H + h] - exp).abs() < 1e-4,
+                    "output mismatch b={} h={} got={} exp={}",
                     b,
                     h,
-                    shared_out[b * H + h],
-                    acc
+                    output[b * H + h],
+                    exp
                 );
             }
         }
@@ -452,13 +526,14 @@ mod tests {
     }
 
     #[test]
-    fn test_down_shared_inter_zero_skips_phase_a() {
-        // routed-only: shared_inter == 0, Phase A skipped.
+    fn test_down_shared_inter_zero_writes_residual_base() {
+        // routed-only: shared_inter == 0, gate weight null → Phase A base = residual.
         let routed_cap = B * KTOP;
         let routed_nonlin = vec![0.01f32; routed_cap * I];
-        let shared_nonlin = vec![0.0f32; 1]; // dummy
+        let shared_nonlin = vec![0.0f32; 1]; // dummy (never read)
         let down_nt = vec![0.002f32; E * H * I];
-        let sdown_nt = vec![0.0f32; 1]; // dummy
+        let input_hidden = vec![0.0f32; B * H]; // dummy (never read)
+        let residual: Vec<f32> = (0..B * H).map(|i| 0.5 + 0.01 * i as f32).collect();
 
         let mut indice = vec![false; E * B];
         let score = vec![1.0f32; E * B];
@@ -471,7 +546,7 @@ mod tests {
         }
 
         let mut routed_out = vec![0.0f32; B * KTOP * H];
-        let mut shared_out = vec![-999.0f32; B * H]; // sentinel
+        let mut output = vec![-999.0f32; B * H]; // sentinel before down
 
         unsafe {
             let routing =
@@ -480,10 +555,13 @@ mod tests {
                 routed_nonlin.as_ptr(),
                 shared_nonlin.as_ptr(),
                 down_nt.as_ptr(),
-                std::ptr::null(),
+                std::ptr::null(), // shared_down_nt (never read)
+                input_hidden.as_ptr(),
+                std::ptr::null(), // shared_gate_weight null => routed-only
+                residual.as_ptr(),
                 routing,
                 routed_out.as_mut_ptr(),
-                shared_out.as_mut_ptr(),
+                output.as_mut_ptr(),
                 B,
                 I,
                 0, // shared_inter == 0
@@ -495,9 +573,9 @@ mod tests {
             op.run(B, 0, B, B, 1, 0);
         }
 
-        // shared_out must remain untouched.
-        for v in &shared_out {
-            assert_eq!(*v, -999.0f32, "shared_out written when shared_inter==0");
+        // Base written by Phase A must equal residual (no shared term).
+        for i in 0..(B * H) {
+            assert_eq!(output[i], residual[i], "output != residual at {}", i);
         }
         // routed_out should have non-zero values.
         let any_nonzero = routed_out.iter().any(|&v| v.abs() > 1e-6);

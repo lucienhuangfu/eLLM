@@ -5,12 +5,12 @@ use crate::kernel::common::matmul_params::MatMulParams;
 use crate::mem_mgr::mem_pool::GlobalMemPool;
 use crate::num_traits::NegInfinity;
 use crate::num_traits::{Exp, Sigmoid, Sqrt};
-use crate::operators::sparse_moe::routing::{compact_moe_enabled, MoeRouting};
-use crate::operators::sparse_moe::{
-    SharedDown, SharedGateUp, SharedMergeAdd, NonSharedDown, NonSharedGateUp, NonSharedMergeAdd,
-};
 use crate::operators::operator::Operator;
 use crate::operators::routing::{MatMulSigmoid, MoeSoftmaxNorm, MoeTopkNorm, TopKSoftmax};
+use crate::operators::sparse_moe::routing::{compact_moe_enabled, MoeRouting};
+use crate::operators::sparse_moe::{
+    NonSharedDown, NonSharedGateUp, NonSharedMergeAdd, SharedDown, SharedGateUp, SharedMergeAdd,
+};
 
 use super::{GlobalOperatorQueue, Tensor};
 
@@ -173,23 +173,27 @@ where
         + GlobalOperatorQueue,
 {
     /// Split gate/up+SiLU and down into two operators, connected by compact nonlin buffers.
-    /// Returns routed `[token, K, H]` and shared `[token, H]`. When `shared_inter == 0` the shared
-    /// weights are `None` (null pointers, never read) and Phase A is skipped → routed-only.
+    /// Returns routed `[token, K, H]` and the final output block `[token, H]`. `SharedDown` Phase A
+    /// writes the base (residual + gated shared) directly into the output block, which `SharedMergeAdd`
+    /// aliases by name. When `shared_inter == 0` the shared weights are `None` (null pointers, never
+    /// read) and Phase A degenerates to `output = residual` → routed-only.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_mlp_fused(
         &self,
-        gate_weights: &Tensor<T>,                // [E, I, H]
-        up_weights: &Tensor<T>,                  // [E, I, H]
-        down_weights: &Tensor<T>,                // [E, H, I]
-        shared_gate_weights: Option<&Tensor<T>>, // [Is, H]
-        shared_up_weights: Option<&Tensor<T>>,   // [Is, H]
-        shared_down_weights: Option<&Tensor<T>>, // [H, Is]
+        gate_weights: &Tensor<T>,                      // [E, I, H]
+        up_weights: &Tensor<T>,                        // [E, I, H]
+        down_weights: &Tensor<T>,                      // [E, H, I]
+        shared_gate_weights: Option<&Tensor<T>>,       // [Is, H]
+        shared_up_weights: Option<&Tensor<T>>,         // [Is, H]
+        shared_down_weights: Option<&Tensor<T>>,       // [H, Is]
+        shared_expert_gate_weight: Option<&Tensor<T>>, // [H] shared gate weight (moved from merge)
+        residual: &Tensor<T>,                          // [token, H] residual rows
         routing: MoeRouting<T>,
         num_experts_per_tok: usize,
         shared_inter: usize,
         decode_only_flag: bool,
         routed_scope_name: String,
-        shared_scope_name: String,
+        output_scope_name: String,
     ) -> (Self, Self) {
         let token_count = self.row_count();
         let hidden_size = self.last_dim();
@@ -197,9 +201,11 @@ where
         let num_experts = gate_weights.shape[0];
 
         let routed_shape = vec![token_count, num_experts_per_tok, hidden_size];
-        let shared_shape = vec![token_count, hidden_size];
+        let output_shape = vec![token_count, hidden_size];
         let routed_tensor = Self::output_tensor(routed_shape, &routed_scope_name);
-        let shared_tensor = Self::output_tensor(shared_shape, &shared_scope_name);
+        // Shared base is written straight into the final output block, aliased by name with the
+        // merge operator's output (same scope → same MemPool block).
+        let output_tensor = Self::output_tensor(output_shape, &output_scope_name);
 
         // Allocate intermediate nonlin buffers (compact layout for routed).
         let routed_nonlin_cap = routing.total_route_capacity();
@@ -210,11 +216,11 @@ where
         let shared_nonlin = if shared_inter > 0 {
             Self::from_mem_pool(
                 vec![token_count, shared_inter],
-                format!("{shared_scope_name}.nonlin"),
+                format!("{output_scope_name}.nonlin"),
             )
         } else {
             // Dummy 1-element tensor for routed-only (never read).
-            Self::from_mem_pool(vec![1], format!("{shared_scope_name}.nonlin_dummy"))
+            Self::from_mem_pool(vec![1], format!("{output_scope_name}.nonlin_dummy"))
         };
 
         let null_ptr: *const T = std::ptr::null();
@@ -245,7 +251,8 @@ where
         });
         Self::enqueue(gate_up_op);
 
-        // Enqueue SharedDown.
+        // Enqueue SharedDown: Phase A writes base (residual + gated shared) into the output block,
+        // Phase B writes routed [token,K,H]. Gate/residual/input_hidden are read here (moved from merge).
         let down_op = Operator::SharedDown(unsafe {
             SharedDown::new(
                 routed_nonlin.data,
@@ -254,9 +261,14 @@ where
                 shared_down_weights
                     .map(|t| t.data as *const T)
                     .unwrap_or(null_ptr),
+                self.data, // input_hidden x [token,H]
+                shared_expert_gate_weight
+                    .map(|t| t.data as *const T)
+                    .unwrap_or(null_ptr),
+                residual.data, // residual [token,H]
                 routing,
                 routed_tensor.data,
-                shared_tensor.data,
+                output_tensor.data,
                 token_count,
                 inter,
                 shared_inter,
@@ -268,45 +280,30 @@ where
         });
         Self::enqueue(down_op);
 
-        (routed_tensor, shared_tensor)
+        (routed_tensor, output_tensor)
     }
 
-    /// Merge residual + routed slots + (optionally) the gated shared-expert output.
-    /// `shared_out`/`shared_gate_weight` are `None` for a routed-only model, in which case
-    /// null pointers are passed and the operator skips the gated shared term.
-    /// 合并 residual + routed slot +（可选）带门控的 shared expert 输出。routed-only 模型
-    /// 传 `None`，此时用空指针，算子跳过带门控的 shared 项。
-    #[allow(clippy::too_many_arguments)]
-    pub fn moe_merge_add_fused(
-        &self,
-        residual: &Tensor<T>,                   // [token, H]
-        shared_out: Option<&Tensor<T>>,         // [token, H]
-        shared_gate_weight: Option<&Tensor<T>>, // [H]
-        input_hidden: &Tensor<T>,               // [token, H]
-        routing: MoeRouting<T>,
-        decode_only_flag: bool,
-        scope_name: String,
-    ) -> Self {
-        let output_shape = residual.shape.clone();
-        let output_tensor = Self::output_tensor(output_shape, &scope_name);
+    /// Pure routed accumulator: adds routed slots onto the base that `SharedDown` Phase A already
+    /// wrote into the output block. The output block is requested under the same scope name as the
+    /// down output, so `MemPool` aliases the very same buffer.
+    /// 纯 routed 累加器：在 `SharedDown` 阶段 A 已写入输出块的基址上累加 routed slot。输出块以与
+    /// down 输出相同的 scope 名申请，内存池据此复用同一缓冲。
+    pub fn moe_merge_add_fused(&self, decode_only_flag: bool, final_output_scope: String) -> Self {
+        // `self` is the routed tensor [token, K, H].
+        let token_count = self.shape[0];
+        let num_experts_per_token = self.shape[1];
+        let hidden_size = self.last_dim();
 
-        let null_ptr: *const T = std::ptr::null();
+        // Same name as the down output → same MemPool block (holds the residual+gated-shared base).
+        let output_shape = vec![token_count, hidden_size];
+        let output_tensor = Self::output_tensor(output_shape, &final_output_scope);
+
         let operator = Operator::SharedMergeAdd(SharedMergeAdd::new(
             self.data,
-            residual.data,
-            shared_out.map(|t| t.data as *const T).unwrap_or(null_ptr),
-            shared_gate_weight
-                .map(|t| t.data as *const T)
-                .unwrap_or(null_ptr),
-            input_hidden.data,
-            routing,
             output_tensor.data,
-            1,
-            self.row_count(),
-            routing.num_experts,
-            self.shape[1],
-            self.last_dim(),
-            false,
+            num_experts_per_token,
+            hidden_size,
+            token_count,
             decode_only_flag,
         ));
 
