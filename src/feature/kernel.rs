@@ -311,8 +311,7 @@ pub(crate) mod reference {
                         }
                     }
                     let v = acc * cfg.rescale_factor;
-                    resized[c * rh * rw + y * rw + x] =
-                        (v - cfg.image_mean[c]) / cfg.image_std[c];
+                    resized[c * rh * rw + y * rw + x] = (v - cfg.image_mean[c]) / cfg.image_std[c];
                 }
             }
         }
@@ -355,7 +354,9 @@ mod tests {
 
     fn random_image(w: usize, h: usize) -> Vec<u8> {
         let mut rng = rand::rng();
-        (0..w * h * 3).map(|_| rng.random_range(0..=255u8)).collect()
+        (0..w * h * 3)
+            .map(|_| rng.random_range(0..=255u8))
+            .collect()
     }
 
     #[test]

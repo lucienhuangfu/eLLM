@@ -111,8 +111,9 @@ impl PreprocessConfig {
         if processor_path.exists() {
             let raw = std::fs::read_to_string(&processor_path)
                 .map_err(|e| anyhow::anyhow!("unable to read {}: {e}", processor_path.display()))?;
-            let value: Value = serde_json::from_str(&raw)
-                .map_err(|e| anyhow::anyhow!("unable to parse {}: {e}", processor_path.display()))?;
+            let value: Value = serde_json::from_str(&raw).map_err(|e| {
+                anyhow::anyhow!("unable to parse {}: {e}", processor_path.display())
+            })?;
             if let Some(sub) = value.get("image_processor") {
                 check_do_flags(sub, &processor_path)?;
                 return serde_json::from_value(sub.clone()).map_err(|e| {
@@ -132,10 +133,7 @@ impl PreprocessConfig {
                 .map_err(|e| anyhow::anyhow!("unable to parse {}: {e}", image_path.display()))?;
             check_do_flags(&value, &image_path)?;
             return serde_json::from_value(value).map_err(|e| {
-                anyhow::anyhow!(
-                    "unable to deserialize {}: {e}",
-                    image_path.display()
-                )
+                anyhow::anyhow!("unable to deserialize {}: {e}", image_path.display())
             });
         }
 
