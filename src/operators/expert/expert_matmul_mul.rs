@@ -3,6 +3,7 @@
 
 use crate::kernel;
 use crate::kernel::common::matmul_params::MatMulParams;
+use crate::kernel::x86_64::f16_amx::prefill_projection::{PrefillProjection, MIN_ROWS, PANEL};
 use crate::operators::expert::expert_routing::{ExpertRouting, ExpertTaskMeta};
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 use crate::operators::traits::ExpertsDownTrait;
@@ -10,6 +11,7 @@ use std::f16;
 use std::marker::PhantomData;
 use std::ops::{Add, Mul};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 // Variable naming used in this operator:
 // - token_block_rows / token_block_start: routed-token macro block inside one expert.
@@ -26,25 +28,16 @@ use std::sync::atomic::Ordering;
 // - routed_token_begin / token_offset_in_block：compact expert queue 中的位置。
 // - topk_slot：某个 expert route 在 token-major 输出中的 slot。
 
-/// Experts Down Projection:
-///   NONLIN[e, b, Hmid]   ×  W_down[e, Hmid, H]   → OUT[b, slot(b,e), H]
-///
-/// Routing uses a compact per-expert queue.
-/// 路由使用按 expert 压紧的 token 队列。
-///
-/// Output slots are resolved from the token-major top-k expert list.
-/// 输出 slot 从 token-major 的 top-k expert 列表中解析。
-///
-/// This operator does not add residual.
-/// 该算子不做 residual 累加。
+/// Applies the down projection and route weights to the gated expert activations.
+/// Compact input and output share the same expert-major row order.
 #[derive(Clone)]
 pub struct ExpertMatMulDown<T> {
-    pub nonlin_ptr: ConstPtr<T>, // Nonlinear input: [E, B, Hmid]. 非线性输入。
+    pub nonlin_ptr: ConstPtr<T>, // Nonlinear input, with Hmid columns per row.
     pub wdown_nt_ptr: ConstPtr<T>, // Down weight NT: [E, H, Hmid]. down 权重 NT 布局。
 
     pub routing: ExpertRouting<T>,
 
-    pub output_ptr: MutPtr<T>, // Token-major output: [B, Ktop, H]. token-major 输出。
+    pub output_ptr: MutPtr<T>, // Weighted output, with H columns per row.
 
     pub num_experts: usize, // Expert count. expert 数量。
     pub num_token: usize,   // Token capacity. token 容量。
@@ -61,6 +54,7 @@ pub struct ExpertMatMulDown<T> {
     // Weight panels are packed in new(), so run() only reads prebuilt memory.
     // 权重 panel 在 new() 中提前 pack，run() 中只读取已准备好的内存。
     packed_wdown: Box<[T]>, // [E][reduction_panels][output_panels][reduction_block * micro_cols]
+    shared_weights: Option<Arc<[PrefillProjection]>>,
     packed_panel_stride: usize, // reduction_block_cols * micro_tile_cols
 
     // Input tile: micro_rows × reduction_block, row-major.
@@ -99,10 +93,10 @@ where
     }
 
     pub unsafe fn new(
-        nonlin_ptr: *const T,   // Nonlinear input: [E,B,Hmid]. 非线性输入。
+        nonlin_ptr: *const T,
         wdown_nt_ptr: *const T, // Down weight NT: [E,H,Hmid]. down 权重 NT 布局。
         routing: ExpertRouting<T>,
-        output_ptr: *mut T, // Token-major output: [B,Ktop,H]. token-major 输出。
+        output_ptr: *mut T,
 
         num_experts: usize,
         num_token: usize,
@@ -112,6 +106,38 @@ where
 
         params: MatMulParams,
         decode_only_flag: bool,
+    ) -> Self {
+        Self::new_with_amx(
+            nonlin_ptr,
+            wdown_nt_ptr,
+            routing,
+            output_ptr,
+            num_experts,
+            num_token,
+            hmid,
+            h,
+            num_topk,
+            params,
+            decode_only_flag,
+            false,
+        )
+    }
+
+    pub(crate) unsafe fn new_with_amx(
+        nonlin_ptr: *const T,
+        wdown_nt_ptr: *const T, // Down weight NT: [E,H,Hmid]. down 权重 NT 布局。
+        routing: ExpertRouting<T>,
+        output_ptr: *mut T,
+
+        num_experts: usize,
+        num_token: usize,
+        hmid: usize,
+        h: usize,
+        num_topk: usize,
+
+        params: MatMulParams,
+        decode_only_flag: bool,
+        amx: bool,
     ) -> Self {
         let token_block_rows = params.a_row_step_macro.max(1);
         let reduction_block_cols = params.column_step_macro.max(1);
@@ -127,14 +153,27 @@ where
         // 权重要求按每个 expert 的 NT 布局传入：[H][Hmid]，行距为 Hmid。
 
         let packed_panel_stride = reduction_block_cols * micro_tile_cols;
-        let packed_wdown = Self::pack_expert_b_panels(
-            wdown_nt_ptr,
-            num_experts,
-            h,
-            hmid,
-            reduction_block_cols,
-            micro_tile_cols,
-        );
+        let shared_weights = if amx
+            && routing.compact_rows.is_some()
+            && !decode_only_flag
+            && num_token >= MIN_ROWS
+        {
+            Self::pack_shared(wdown_nt_ptr, num_experts, h, hmid).map(Arc::from)
+        } else {
+            None
+        };
+        let packed_wdown = if shared_weights.is_some() {
+            Box::default()
+        } else {
+            Self::pack_expert_b_panels(
+                wdown_nt_ptr,
+                num_experts,
+                h,
+                hmid,
+                reduction_block_cols,
+                micro_tile_cols,
+            )
+        };
 
         // Allocate thread-private pools once in new().
         // 在 new() 中一次性分配每线程私有缓存。
@@ -174,13 +213,14 @@ where
             h,
             num_topk,
             decode_only_flag,
-            compact_input: crate::operators::expert::expert_routing::compact_moe_enabled(),
+            compact_input: routing.compact_rows.is_some(),
 
             params,
             _marker: PhantomData,
 
             packed_wdown,
             packed_panel_stride,
+            shared_weights,
 
             a_tile_pool,
             a_tile_stride,
@@ -351,21 +391,23 @@ where
                 }
 
                 let token_begin = routed_count;
-                let routed_token_count = routed_token_count.min(batch_size);
+                let routed_token_count = if self.compact_input {
+                    routed_token_count
+                } else {
+                    routed_token_count.min(batch_size)
+                };
                 for expert_queue_pos in 0..routed_token_count {
                     let route_offset = self.routing.expert_offset(expert_id, expert_queue_pos);
                     let token_id = *self.routing.index_tensor.ptr.add(route_offset);
-                    let token_topk_row =
-                        self.routing.topk_indices.ptr.add(token_id * self.num_topk);
-                    let mut topk_slot = 0usize;
-                    for slot_index in 0..self.num_topk {
-                        if *token_topk_row.add(slot_index) == expert_id {
-                            topk_slot = slot_index;
-                            break;
-                        }
+                    if !self.compact_input {
+                        let token_topk_row =
+                            self.routing.topk_indices.ptr.add(token_id * self.num_topk);
+                        let topk_slot = (0..self.num_topk)
+                            .find(|&slot| *token_topk_row.add(slot) == expert_id)
+                            .unwrap_or(0);
+                        *routed_slots_ptr.add(routed_count) = topk_slot as u8;
                     }
                     *routed_tokens_ptr.add(routed_count) = token_id as u32;
-                    *routed_slots_ptr.add(routed_count) = topk_slot as u8;
                     *routed_scores_ptr.add(routed_count) =
                         *self.routing.score_tensor.ptr.add(route_offset);
                     routed_count += 1;
@@ -409,12 +451,25 @@ where
         thread_num: usize,
         thread_id: usize,
     ) {
+        if thread_num == 0 || thread_id >= thread_num {
+            return;
+        }
         unsafe {
             let active_token_count = if self.decode_only_flag {
                 lift_size
             } else {
                 _total_size
             };
+            if let Some(weights) = &self.shared_weights {
+                self.run_shared(
+                    weights,
+                    prefill_size,
+                    active_token_count,
+                    thread_num,
+                    thread_id,
+                );
+                return;
+            }
             let output_cols = self.h;
             let reduction_cols = self.hmid;
 
@@ -436,10 +491,6 @@ where
             // Thread-private scratch slices.
             // 每线程私有 scratch 切片。
             let (a_tile, acc, idx_buf) = self.thread_slices(thread_id);
-
-            if thread_num == 0 || thread_id >= thread_num {
-                return;
-            }
 
             let mut task_meta_index = 0usize;
             for task_id in (thread_id..total_tasks).step_by(thread_num) {
@@ -567,19 +618,22 @@ where
                             reduction_col_start += reduction_block_cols;
                         }
 
-                        // Scatter each valid row back to token-major output with route weight.
-                        // 将每个有效行乘以路由权重后写回 token-major 输出。
+                        // Apply each route's weight and store its output row.
                         for row_in_tile in 0..valid_rows {
                             let route_index =
                                 routed_token_begin + token_offset_in_block + row_in_tile;
-                            let token_id = routed_tokens[route_index] as usize;
                             let route_weight = routed_scores[route_index];
-                            let topk_slot = routed_slots[route_index] as usize;
-
+                            let output_row_index = if self.compact_input {
+                                route_index
+                            } else {
+                                let token_id = routed_tokens[route_index] as usize;
+                                let topk_slot = routed_slots[route_index] as usize;
+                                token_id * self.num_topk + topk_slot
+                            };
                             let out_row = self.output_ptr.ptr.add(
-                                token_id * (self.num_topk * output_cols)
-                                    + topk_slot * output_cols
-                                    + (output_col_start + output_col_offset),
+                                output_row_index * output_cols
+                                    + output_col_start
+                                    + output_col_offset,
                             );
 
                             let acc_row = acc.add(row_in_tile * micro_tile_cols) as *const T;
@@ -600,6 +654,130 @@ where
 
                     output_col_offset += micro_tile_cols;
                 }
+            }
+        }
+    }
+}
+
+trait SharedExpertDown<T> {
+    unsafe fn pack_shared(
+        weights: *const T,
+        experts: usize,
+        cols: usize,
+        depth: usize,
+    ) -> Option<Vec<PrefillProjection>>;
+
+    unsafe fn run_shared(
+        &self,
+        weights: &[PrefillProjection],
+        prefill_rows: usize,
+        rows: usize,
+        threads: usize,
+        worker: usize,
+    );
+}
+
+impl<T> SharedExpertDown<T> for ExpertMatMulDown<T> {
+    default unsafe fn pack_shared(
+        _: *const T,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) -> Option<Vec<PrefillProjection>> {
+        None
+    }
+
+    default unsafe fn run_shared(
+        &self,
+        _: &[PrefillProjection],
+        _: usize,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) {
+        unreachable!("only FP16 prepares VNNI2 expert weights")
+    }
+}
+
+impl SharedExpertDown<f16> for ExpertMatMulDown<f16> {
+    unsafe fn pack_shared(
+        weights: *const f16,
+        experts: usize,
+        cols: usize,
+        depth: usize,
+    ) -> Option<Vec<PrefillProjection>> {
+        if experts == 0
+            || cols == 0
+            || depth == 0
+            || !std::is_x86_feature_detected!("avx512fp16")
+            || !std::is_x86_feature_detected!("amx-fp16")
+        {
+            return None;
+        }
+        let weight_len = cols * depth;
+        std::slice::from_raw_parts(weights, experts * weight_len)
+            .chunks_exact(weight_len)
+            .map(|weight| PrefillProjection::pack(weight, cols, depth))
+            .collect()
+    }
+
+    unsafe fn run_shared(
+        &self,
+        weights: &[PrefillProjection],
+        prefill_rows: usize,
+        rows: usize,
+        threads: usize,
+        worker: usize,
+    ) {
+        const ROW_BLOCK: usize = 32;
+        let panels = self.h / PANEL;
+        let (tasks, tokens, _, scores, total) =
+            self.build_task_space(worker, rows, ROW_BLOCK, panels);
+        let amx_ready = prefill_rows >= MIN_ROWS && PrefillProjection::amx_ready();
+        let mut task_index = 0;
+        for task in (worker..total).step_by(threads) {
+            while tasks[task_index].task_end <= task {
+                task_index += 1;
+            }
+            let meta = tasks[task_index];
+            let tile = task - meta.task_begin;
+            let offset = tile / panels * ROW_BLOCK;
+            let panel = tile % panels;
+            let start = meta.token_begin + offset;
+            let end = start + (meta.sequence_length - offset).min(ROW_BLOCK);
+            let projection = &weights[meta.expert_id];
+
+            let mut begin = start;
+            while begin < end {
+                // The expert queue can interleave prefill and decode routes. Keep each
+                // decode route on FP16 while projecting contiguous prefill runs together.
+                let prefill = amx_ready && (tokens[begin] as usize) < prefill_rows;
+                let limit = if amx_ready {
+                    begin
+                        + tokens[begin..end]
+                            .iter()
+                            .take_while(|&&token| ((token as usize) < prefill_rows) == prefill)
+                            .count()
+                } else {
+                    end
+                };
+                let input = self.nonlin_ptr.ptr.add(begin * self.hmid);
+                let output = self.output_ptr.ptr.add(begin * self.h);
+                let count = limit - begin;
+                if prefill && count >= MIN_ROWS {
+                    projection.run_packed(input, None, output, count, panels, panel);
+                } else {
+                    projection.run_packed_avx(input, None, output, count, panels, panel);
+                }
+                begin = limit;
+            }
+
+            for (row, &score) in scores[start..end].iter().enumerate() {
+                let output = self
+                    .output_ptr
+                    .ptr
+                    .add((start + row) * self.h + panel * PANEL);
+                kernel::x86_64::f16_512::moe_down::moe_down_scale_panel(output, score, PANEL);
             }
         }
     }

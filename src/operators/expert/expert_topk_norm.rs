@@ -59,6 +59,10 @@ where
         thread_num: usize,
         thread_id: usize,
     ) {
+        if thread_id != 0 {
+            return;
+        }
+
         for expert in 0..self.num_experts {
             unsafe {
                 (&*self.routing.expert_counts.ptr.add(expert)).store(0, Ordering::Release);
@@ -89,6 +93,7 @@ where
                         let pos = (&*self.routing.expert_counts.ptr.add(expert_idx))
                             .fetch_add(1, Ordering::AcqRel);
                         debug_assert!(pos < self.routing.capacity_per_expert);
+                        self.routing.record_compact_position(topk_offset + slot, pos);
                         let dst = self.routing.expert_offset(expert_idx, pos);
                         *self.routing.index_tensor.ptr.add(dst) = token_index;
                         *self.routing.score_tensor.ptr.add(dst) =
@@ -97,6 +102,7 @@ where
                 }
             }
         }
+        unsafe { self.routing.finalize_compact_rows(task_size) };
     }
 }
 

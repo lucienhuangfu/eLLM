@@ -60,7 +60,9 @@ fn compare_and_report(name: &str, output: &[f32], expected: &[f32], dump_dir: &P
     let mut dot = 0.0f64;
     let mut norm_rust = 0.0f64;
     let mut norm_py = 0.0f64;
+    let mut max_ulp = 0;
     let mut first_bad_idx = None;
+    assert_eq!(output.len(), expected.len());
 
     for i in 0..output.len() {
         let diff = (output[i] - expected[i]).abs();
@@ -73,7 +75,19 @@ fn compare_and_report(name: &str, output: &[f32], expected: &[f32], dump_dir: &P
         dot += r * p;
         norm_rust += r * r;
         norm_py += p * p;
-        if diff > 1e-3 && first_bad_idx.is_none() {
+        let actual = output[i] as f16;
+        let reference = expected[i] as f16;
+        let a = actual.to_bits();
+        let b = reference.to_bits();
+        let ulps = if !actual.is_finite() || !reference.is_finite() {
+            u16::MAX
+        } else if a >> 15 == b >> 15 {
+            a.abs_diff(b)
+        } else {
+            (a & 0x7fff) + (b & 0x7fff)
+        };
+        max_ulp = max_ulp.max(ulps);
+        if ulps > 1 && first_bad_idx.is_none() {
             first_bad_idx = Some(i);
         }
     }
@@ -87,9 +101,11 @@ fn compare_and_report(name: &str, output: &[f32], expected: &[f32], dump_dir: &P
 
     write_npy_f32(dump_dir.join(format!("rust_{}.npy", name)), output);
 
-    let passed = max_err < 1e-3 && cosine > 0.9999;
+    // FP32 reduction order and reciprocal rounding can move an FP16
+    // result to its immediate neighbor. Report absolute error as well.
+    let passed = max_ulp <= 1 && cosine > 0.9999;
     println!(
-        "  {}: max_err={:.2e} mean_err={:.2e} cosine={:.10} {}",
+        "  {}: max_err={:.2e} mean_err={:.2e} max_ulp={max_ulp} cosine={:.10} {}",
         name,
         max_err,
         mean_err,
@@ -116,6 +132,7 @@ fn main() {
     let eps: f16 = 1e-6f32 as f16;
 
     println!("=== RMSMap Alignment Test ===");
+    let mut all_passed = true;
 
     // Test 1: Sequential inputs with weight=1
     println!("\n--- Test 1: Sequential, weight=1 ---");
@@ -123,7 +140,7 @@ fn main() {
     let weight_ones = load_npy_f32(dump_dir.join("weight_ones.npy"));
     let expected_seq = load_npy_f32(dump_dir.join("expected_seq.npy"));
     let output_seq = run_test(&input_seq, &weight_ones, hidden_size, eps, num_rows, false);
-    compare_and_report("seq", &output_seq, &expected_seq, dump_dir);
+    all_passed &= compare_and_report("seq", &output_seq, &expected_seq, dump_dir);
 
     // Test 2: Zeros
     println!("\n--- Test 2: Zeros ---");
@@ -137,28 +154,28 @@ fn main() {
         num_rows,
         false,
     );
-    compare_and_report("zeros", &output_zeros, &expected_zeros, dump_dir);
+    all_passed &= compare_and_report("zeros", &output_zeros, &expected_zeros, dump_dir);
 
     // Test 3: Ones
     println!("\n--- Test 3: Ones ---");
     let input_ones = load_npy_f32(dump_dir.join("input_ones.npy"));
     let expected_ones = load_npy_f32(dump_dir.join("expected_ones.npy"));
     let output_ones = run_test(&input_ones, &weight_ones, hidden_size, eps, num_rows, false);
-    compare_and_report("ones", &output_ones, &expected_ones, dump_dir);
+    all_passed &= compare_and_report("ones", &output_ones, &expected_ones, dump_dir);
 
     // Test 4: Random with weight=1
     println!("\n--- Test 4: Random, weight=1 ---");
     let input_rand = load_npy_f32(dump_dir.join("input_rand.npy"));
     let expected_rand = load_npy_f32(dump_dir.join("expected_rand.npy"));
     let output_rand = run_test(&input_rand, &weight_ones, hidden_size, eps, num_rows, false);
-    compare_and_report("rand", &output_rand, &expected_rand, dump_dir);
+    all_passed &= compare_and_report("rand", &output_rand, &expected_rand, dump_dir);
 
     // Test 5: Random with random weight
     println!("\n--- Test 5: Random, random weight ---");
     let weight_rand = load_npy_f32(dump_dir.join("weight_rand.npy"));
     let expected_rand_w = load_npy_f32(dump_dir.join("expected_rand_w.npy"));
     let output_rand_w = run_test(&input_rand, &weight_rand, hidden_size, eps, num_rows, false);
-    compare_and_report("rand_w", &output_rand_w, &expected_rand_w, dump_dir);
+    all_passed &= compare_and_report("rand_w", &output_rand_w, &expected_rand_w, dump_dir);
 
     // Test 6: Decode-only mode (single row)
     println!("\n--- Test 6: Decode-only mode ---");
@@ -179,7 +196,7 @@ fn main() {
     let output_decode = f16_to_f32(&output_decode_f16);
     let expected_decode = &expected_rand_w[..hidden_size];
     write_npy_f32(dump_dir.join("rust_decode.npy"), &output_decode);
-    compare_and_report("decode", &output_decode, expected_decode, dump_dir);
+    all_passed &= compare_and_report("decode", &output_decode, expected_decode, dump_dir);
 
-    println!("\n=== Done ===");
+    assert!(all_passed, "RMSMap differs from the FP16 reference by more than one ULP");
 }

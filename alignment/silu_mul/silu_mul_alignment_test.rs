@@ -45,7 +45,7 @@ fn main() {
         head_num,
         head_size,
     );
-    operator.run(prefill_size, 0, 1, 0);
+    operator.run(prefill_size, prefill_size, 1, 0);
 
     // Write Rust output to NumPy file
     write_npy_f32(dump_dir.join("rust_silu_mul_output.npy"), &output);
@@ -77,6 +77,7 @@ fn main() {
 
     let passed = max_abs_error < 1e-5 && mean_abs_error < 1e-6 && cosine_similarity > 0.999999;
     println!("\n{}", if passed { "PASS" } else { "FAIL" });
+    assert!(passed, "SiLU times up projection differs from the PyTorch reference");
 
     println!("\n--- Done ---");
 }

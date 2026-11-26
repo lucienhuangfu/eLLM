@@ -8,7 +8,7 @@ use crate::operators::operator::Operator;
 use crate::operators::routing::MatMulTopK;
 
 use super::storage::leaked_aligned_ptr;
-use super::{GlobalOperatorQueue, Tensor};
+use super::{AmxProjections, GlobalOperatorQueue, Tensor};
 
 impl<T> Tensor<T>
 where
@@ -81,8 +81,9 @@ where
         let output_tensor = Self::output_tensor(output_shape, &scope_name);
         let column = self.last_dim();
 
+        let shared = AmxProjections::configured() != AmxProjections::Disabled;
         let operator = unsafe {
-            Operator::MatMul(MatMul::new(
+            Operator::MatMul(MatMul::new_with_projection(
                 self.data,
                 tensor2.data,
                 output_tensor.data,
@@ -92,6 +93,7 @@ where
                 tensor2.shape[0],
                 column,
                 decode_only_flag,
+                shared,
             ))
         };
 
@@ -110,6 +112,7 @@ where
         decode_only_flag: bool,
         tensor_name: String,
     ) -> Self {
+        let shared = AmxProjections::configured() != AmxProjections::Disabled;
         let a_row = self.row_count();
         let output_shape = vec![a_row, tensor2.shape[0]];
 
@@ -119,7 +122,7 @@ where
         let output_tensor = Self::from_mem_pool(output_shape, tensor_name);
 
         let operator = Operator::MatMulAdd(unsafe {
-            MatMulAdd::new(
+            MatMulAdd::new_with_projection(
                 self.data,
                 tensor2.data,
                 tensor3.data,
@@ -129,6 +132,7 @@ where
                 b_row,
                 column,
                 decode_only_flag,
+                shared.then_some("shared-mixed"),
             )
         });
 
@@ -180,7 +184,8 @@ where
             format!("{}.v_proj.output", scope_name),
         );
 
-        let operator = Operator::MatMul3(MatMul3::new(
+        let shared = AmxProjections::configured() != AmxProjections::Disabled;
+        let operator = Operator::MatMul3(MatMul3::new_with_projection(
             self.data,
             q_weight.data,
             q_state.data,
@@ -204,6 +209,7 @@ where
             params.column_step_macro,
             params.a_row_step_micro,
             params.b_row_step_micro,
+            shared,
         ));
 
         // Packed copies now live in MatMul3; free originals from pool.

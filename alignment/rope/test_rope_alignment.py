@@ -239,7 +239,7 @@ def main():
         else:
             print("✗ Partial rotary case does not match")
 
-        return
+        return 1
 
     # Compare if we have both
     all_passed = True
@@ -248,7 +248,8 @@ def main():
     all_passed = compare_arrays(python_output_yarn, rust_output_yarn, "RoPE (Yarn)") and all_passed
 
     print(f"\n{'All tests PASSED' if all_passed else 'Some tests FAILED'}")
+    return 0 if all_passed else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

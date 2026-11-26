@@ -273,7 +273,7 @@ mod test {
     use crate::operators::expert::expert_routing::ExpertRouting;
     use crate::operators::send_sync_ptr::SharedMut;
     use crate::runtime::SequenceSlice;
-    use crate::runtime::{Phase, Scheduler, SessionMode, SlotManager, SlotState};
+    use crate::runtime::{Phase, Scheduler, SlotState};
     use approx::assert_ulps_eq;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
@@ -404,27 +404,7 @@ mod test {
         sequences[SEQUENCE_LENGTH..SEQUENCE_LENGTH * 2].copy_from_slice(&[4, 5, 6, 7, 0]);
 
         let slot_list = Arc::new(SharedMut::new(Vec::new()));
-        let slot_sequences = Arc::new(SharedMut::new(
-            crate::runtime::SlotSequence::<f16>::new(
-                std::ptr::null_mut(),
-                BATCH_SIZE,
-                SEQUENCE_LENGTH,
-                "gpt2",
-                "gpt2",
-                "gpt2",
-            )
-            .unwrap(),
-        ));
-        let slot_manager = Arc::new(SlotManager::new(
-            BATCH_SIZE,
-            slot_sequences,
-            Arc::clone(&slot_list),
-            SessionMode::Reusable,
-            600000, // 10 minutes
-            true,
-            true,
-        ));
-        let scheduler = Scheduler::new(SEQUENCE_LENGTH, BATCH_SIZE, THREAD_NUM, slot_list);
+        let scheduler = Scheduler::new(BATCH_SIZE, BATCH_SIZE * SEQUENCE_LENGTH, THREAD_NUM, slot_list);
         scheduler.slot_list().with_mut(|bl| {
             bl.push(prefill_state(0, 3));
             bl.push(prefill_state(0, 4));
@@ -434,8 +414,10 @@ mod test {
         let task = scheduler.with_task(|t| t.clone());
         let prefill_size = task.prefill_size;
         let decode_size = task.decode_size;
+        let lift_size = task.lift_size;
         assert_eq!(prefill_size, 7);
-        assert_eq!(decode_size, 2);
+        assert_eq!(decode_size, 0);
+        assert_eq!(lift_size, 2);
         assert_eq!(task.slices[0].token_start_index, 0);
         assert_eq!(task.slices[0].length, 3);
         assert_eq!(task.slices[1].token_start_index, 3);
@@ -465,7 +447,7 @@ mod test {
                 &lookup,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -527,7 +509,7 @@ mod test {
                 &matmul3,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -573,7 +555,7 @@ mod test {
                 &attention,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -595,7 +577,7 @@ mod test {
                 &lift,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -610,14 +592,14 @@ mod test {
             attention_output[batch1_last_row * HEAD_DIM]
         );
 
-        let mut input_indices = vec![0usize; decode_size * TOPK * THREAD_NUM];
-        let mut input_values = vec![-100.0f32; decode_size * TOPK * THREAD_NUM];
+        let mut input_indices = vec![0usize; lift_size * TOPK * THREAD_NUM];
+        let mut input_values = vec![-100.0f32; lift_size * TOPK * THREAD_NUM];
         input_indices[0] = 42;
         input_values[0] = 10.0;
         input_indices[TOPK * THREAD_NUM] = 77;
         input_values[TOPK * THREAD_NUM] = 9.0;
-        let mut output_indices = vec![0usize; decode_size * TOPK];
-        let mut output_values = vec![0.0f32; decode_size * TOPK];
+        let mut output_indices = vec![0usize; lift_size * TOPK];
+        let mut output_values = vec![0.0f32; lift_size * TOPK];
         let mut batch_temperature = vec![1.0f32; BATCH_SIZE];
         let topk = Operator::TopKSoftmax(TopKSoftmax::new(
             input_indices.as_ptr(),
@@ -637,7 +619,7 @@ mod test {
                 &topk,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -664,27 +646,7 @@ mod test {
         fn run_chain(thread_num: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
             let sequences = vec![1usize, 2, 3, 0, 0, 0, 4, 5, 6, 7, 0, 0];
             let slot_list = Arc::new(SharedMut::new(Vec::new()));
-            let slot_sequences = Arc::new(SharedMut::new(
-                crate::runtime::SlotSequence::<f16>::new(
-                    std::ptr::null_mut(),
-                    BATCH_SIZE,
-                    SEQUENCE_LENGTH,
-                    "gpt2",
-                    "gpt2",
-                    "gpt2",
-                )
-                .unwrap(),
-            ));
-            let slot_manager = Arc::new(SlotManager::new(
-                BATCH_SIZE,
-                slot_sequences,
-                Arc::clone(&slot_list),
-                SessionMode::Reusable,
-                600000, // 10 minutes
-                true,
-                true,
-            ));
-            let scheduler = Scheduler::new(SEQUENCE_LENGTH, BATCH_SIZE, thread_num, slot_list);
+            let scheduler = Scheduler::new(BATCH_SIZE, BATCH_SIZE * SEQUENCE_LENGTH, thread_num, slot_list);
             scheduler.slot_list().with_mut(|bl| {
                 bl.push(prefill_state(0, 3));
                 bl.push(prefill_state(0, 4));
@@ -693,6 +655,7 @@ mod test {
             let task = scheduler.with_task(|t| t.clone());
             let prefill_size = task.prefill_size;
             let decode_size = task.decode_size;
+            let lift_size = task.lift_size;
             let decode_list = task.slices.clone();
 
             let mut word_embedding = vec![0.0f32; VOCAB_SIZE * HIDDEN_SIZE];
@@ -716,7 +679,7 @@ mod test {
                     &lookup,
                     prefill_size,
                     decode_size,
-                    decode_size,
+                    lift_size,
                     thread_num,
                     &decode_list,
                     slot_list,
@@ -774,7 +737,7 @@ mod test {
                     &matmul3,
                     prefill_size,
                     decode_size,
-                    decode_size,
+                    lift_size,
                     thread_num,
                     &decode_list,
                     slot_list,
@@ -806,27 +769,7 @@ mod test {
         sequences[SEQUENCE_LENGTH..SEQUENCE_LENGTH * 2].copy_from_slice(&[4, 5, 6, 7, 77, 0]);
 
         let slot_list = Arc::new(SharedMut::new(Vec::new()));
-        let slot_sequences = Arc::new(SharedMut::new(
-            crate::runtime::SlotSequence::<f16>::new(
-                std::ptr::null_mut(),
-                BATCH_SIZE,
-                SEQUENCE_LENGTH,
-                "gpt2",
-                "gpt2",
-                "gpt2",
-            )
-            .unwrap(),
-        ));
-        let slot_manager = Arc::new(SlotManager::new(
-            BATCH_SIZE,
-            slot_sequences,
-            Arc::clone(&slot_list),
-            SessionMode::Reusable,
-            600000, // 10 minutes
-            true,
-            true,
-        ));
-        let scheduler = Scheduler::new(SEQUENCE_LENGTH, BATCH_SIZE, THREAD_NUM, slot_list);
+        let scheduler = Scheduler::new(BATCH_SIZE, BATCH_SIZE * SEQUENCE_LENGTH, THREAD_NUM, slot_list);
         scheduler.slot_list().with_mut(|bl| {
             bl.push(decode_state(4));
             bl.push(decode_state(5));
@@ -836,6 +779,7 @@ mod test {
         let task = scheduler.with_task(|t| t.clone());
         let prefill_size = task.prefill_size;
         let decode_size = task.decode_size;
+        let lift_size = task.lift_size;
         assert_eq!(prefill_size, 0);
         assert_eq!(decode_size, 2);
         assert_eq!(task.slices[0].next_sequence_index, 3);
@@ -867,7 +811,7 @@ mod test {
                 &lookup,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -926,7 +870,7 @@ mod test {
                 &matmul3,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -971,7 +915,7 @@ mod test {
                 &attention,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -986,7 +930,7 @@ mod test {
                 &lift,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -1020,7 +964,7 @@ mod test {
                 &topk,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -1048,27 +992,7 @@ mod test {
 
         let mut sequences = vec![10usize, 11, 12, 0, 0, 0];
         let slot_list = Arc::new(SharedMut::new(Vec::new()));
-        let slot_sequences = Arc::new(SharedMut::new(
-            crate::runtime::SlotSequence::<f16>::new(
-                std::ptr::null_mut(),
-                BATCH_SIZE,
-                SEQUENCE_LENGTH,
-                "gpt2",
-                "gpt2",
-                "gpt2",
-            )
-            .unwrap(),
-        ));
-        let slot_manager = Arc::new(SlotManager::new(
-            BATCH_SIZE,
-            slot_sequences,
-            Arc::clone(&slot_list),
-            SessionMode::Reusable,
-            600000, // 10 minutes
-            true,
-            true,
-        ));
-        let scheduler = Scheduler::new(SEQUENCE_LENGTH, BATCH_SIZE, THREAD_NUM, slot_list);
+        let scheduler = Scheduler::new(BATCH_SIZE, BATCH_SIZE * SEQUENCE_LENGTH, THREAD_NUM, slot_list);
         scheduler.slot_list().with_mut(|bl| {
             bl.push(prefill_state(0, 3));
         });
@@ -1099,8 +1023,10 @@ mod test {
         let task = scheduler.with_task(|t| t.clone());
         let prefill_size = task.prefill_size;
         let decode_size = task.decode_size;
+        let lift_size = task.lift_size;
         assert_eq!(prefill_size, 3);
-        assert_eq!(decode_size, 1);
+        assert_eq!(decode_size, 0);
+        assert_eq!(lift_size, 1);
         assert_eq!(task.slices[0].next_sequence_index, 0);
         assert_eq!(task.slices[0].length, 3);
         assert!(task.slices[0].last_token_flag);
@@ -1125,7 +1051,7 @@ mod test {
                 &lookup,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -1166,7 +1092,7 @@ mod test {
                 &matmul3,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -1207,7 +1133,7 @@ mod test {
                 &prefill_attention,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -1224,7 +1150,7 @@ mod test {
                 &lift,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -1235,12 +1161,12 @@ mod test {
             prefill_attention_output[2 * HEAD_DIM]
         );
 
-        let mut input_indices = vec![0usize; decode_size * TOPK * THREAD_NUM];
-        let mut input_values = vec![-100.0f32; decode_size * TOPK * THREAD_NUM];
+        let mut input_indices = vec![0usize; lift_size * TOPK * THREAD_NUM];
+        let mut input_values = vec![-100.0f32; lift_size * TOPK * THREAD_NUM];
         input_indices[0] = 42;
         input_values[0] = 10.0;
-        let mut output_indices = vec![0usize; decode_size * TOPK];
-        let mut output_values = vec![0.0f32; decode_size * TOPK];
+        let mut output_indices = vec![0usize; lift_size * TOPK];
+        let mut output_values = vec![0.0f32; lift_size * TOPK];
         let mut batch_temperature = vec![1.0f32; BATCH_SIZE];
         let topk = Operator::TopKSoftmax(TopKSoftmax::new(
             input_indices.as_ptr(),
@@ -1260,7 +1186,7 @@ mod test {
                 &topk,
                 prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -1276,6 +1202,7 @@ mod test {
         let task = scheduler.with_task(|t| t.clone());
         let decode_prefill_size = task.prefill_size;
         let decode_size = task.decode_size;
+        let lift_size = task.lift_size;
         assert_eq!(decode_prefill_size, 0);
         assert_eq!(decode_size, 1);
         assert_eq!(task.slices[0].next_sequence_index, 3);
@@ -1301,7 +1228,7 @@ mod test {
                 &lookup,
                 decode_prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -1341,7 +1268,7 @@ mod test {
                 &matmul3,
                 decode_prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -1383,7 +1310,7 @@ mod test {
                 &decode_attention,
                 decode_prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,
@@ -1421,7 +1348,7 @@ mod test {
                 &topk,
                 decode_prefill_size,
                 decode_size,
-                decode_size,
+                lift_size,
                 THREAD_NUM,
                 &decode_list,
                 slot_list,

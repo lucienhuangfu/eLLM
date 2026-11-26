@@ -69,7 +69,7 @@ pub fn run_operator_all_threads(
             prefill_size,
             decode_size,
             decode_size,
-            0,
+            prefill_size + decode_size,
             cpu_num,
             tid,
             EMPTY_SLICES,

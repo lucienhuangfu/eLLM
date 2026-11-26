@@ -101,7 +101,7 @@ async fn test_get_prefix_match_len_partial_prefix_match() {
     let handle = manager.acquire_session(session_id).await.unwrap();
     let slot_idx = handle.slot_index;
 
-    let tokens: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let tokens: Vec<u32> = (1..=35).collect();
     manager.slot_sequences.with_mut(|bs| {
         bs.write_tokens_at(slot_idx, 0, &tokens, 1.0).unwrap();
     });
@@ -112,10 +112,17 @@ async fn test_get_prefix_match_len_partial_prefix_match() {
 
     manager.acquire_session(session_id).await.unwrap();
 
-    let new_tokens: Vec<u32> = vec![1, 2, 3, 4, 5, 11, 12, 13];
-    let prefix_len = manager.prefix_match_len(session_id, &new_tokens).await;
-    assert!(prefix_len.is_some());
-    assert_eq!(prefix_len.unwrap(), 5);
+    for mismatch in 0..tokens.len() {
+        let mut new_tokens = tokens.clone();
+        new_tokens[mismatch] ^= 1 << 31;
+        let prefix_len = manager.prefix_match_len(session_id, &new_tokens).await;
+        assert_eq!(prefix_len, (mismatch > 0).then_some(mismatch));
+    }
+
+    for len in 0..=tokens.len() {
+        let prefix_len = manager.prefix_match_len(session_id, &tokens[..len]).await;
+        assert_eq!(prefix_len, (len > 0).then_some(len));
+    }
 }
 
 #[tokio::test]

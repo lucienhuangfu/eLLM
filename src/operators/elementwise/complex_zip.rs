@@ -246,10 +246,7 @@ mod test {
         // operator.set_chunk(chunks);
         let thread_num: usize = num_cpus::get();
         for i in 0..thread_num {
-            // for position_index in 0..sequence_length {
             operator.run(batch_size, 0, thread_num, i);
-            // }
-            break;
         }
 
         assert_eq!(output_data[34..68], expected);

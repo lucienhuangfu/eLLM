@@ -49,23 +49,10 @@ cargo build --release --bin main --bin qwen3_coder_30b_a3b
 The build uses `target-cpu=native`, so build the binary on the machine where it
 will run. Do not copy it to a machine with an older CPU instruction set.
 
-## Optional BRGEMM dependency
+## BRGEMM attention
 
-The default attention backend is `brgemm`. It dynamically loads
-`libtorch_cpu.so` and automatically falls back to the native implementation if
-the required library or CPU support is unavailable.
-
-If PyTorch is installed in a normal Python location, eLLM discovers the library
-automatically:
-
-```bash
-python3 -m pip install torch
-```
-
-For a non-standard installation, set its exact path:
-
-```bash
-export ELLM_LIBTORCH_CPU_PATH=/path/to/libtorch_cpu.so
-```
+The default `brgemm` backend is implemented in Rust. It uses AMX-FP16 where
+available and AVX-512 for small blocks, tails, or CPUs without AMX-FP16. Builds
+without AVX-512 FP16 use the native attention backend.
 
 Continue with the [Quickstart](quickstart.md).

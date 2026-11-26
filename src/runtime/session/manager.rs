@@ -276,15 +276,9 @@ impl<T: Copy + FromNumber + Send + Sync + 'static> SlotManager<T> {
         }
         drop(map);
 
-        let cached_tokens = self
+        let prefix_len = self
             .slot_sequences
-            .with(|seq| seq.token_ids(slot_index, 0, cached_count));
-
-        let prefix_len = cached_tokens
-            .iter()
-            .zip(new_tokens)
-            .take_while(|(a, b)| a == b)
-            .count();
+            .with(|seq| seq.cached_prefix_len(slot_index, cached_count, new_tokens));
 
         (prefix_len > 0).then_some(prefix_len)
     }

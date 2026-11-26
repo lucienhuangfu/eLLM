@@ -1,13 +1,12 @@
 #![allow(non_snake_case)]
 
 use std::arch::x86_64::{
-    _mm512_fmadd_ph, _mm512_loadu_ph, _mm512_mul_ph, _mm512_set1_ph, _mm512_setzero_ph,
-    _mm512_storeu_ph,
+    _mm512_fmadd_ph, _mm512_loadu_ph, _mm512_set1_ph, _mm512_setzero_ph, _mm512_storeu_ph,
 };
 use std::f16;
 
+use super::silu::silu_mul_vector;
 use crate::kernel::common::matmul_params::MatMulParams;
-use crate::kernel::x86_64::f16_512::activation::sigmoid512;
 
 /// 逐 kc 累加：把 A×W_gate 与 A×W_up 的部分和累加到各自的 3×32 累加缓冲。
 /// 约定：累加缓冲 gate_acc / up_acc 的行距 = 32（便于矢量读写）。
@@ -91,30 +90,11 @@ pub unsafe fn fused_finalize_gate_up_silu_mul_block(
     debug_assert_eq!(param.b_row_step_micro, 32);
 
     let ldc_out = param.b_row_step_macro; // <-- N (C 的行距)
-    let ldc_acc = 32usize;
-
-    // load acc
-    let g0 = _mm512_loadu_ph(gate_acc.add(0 * ldc_acc));
-    let g1 = _mm512_loadu_ph(gate_acc.add(1 * ldc_acc));
-    let g2 = _mm512_loadu_ph(gate_acc.add(2 * ldc_acc));
-
-    let u0 = _mm512_loadu_ph(up_acc.add(0 * ldc_acc));
-    let u1 = _mm512_loadu_ph(up_acc.add(1 * ldc_acc));
-    let u2 = _mm512_loadu_ph(up_acc.add(2 * ldc_acc));
-
-    // SiLU(g) = g * sigmoid(g)
-    let s0 = sigmoid512(g0);
-    let s1 = sigmoid512(g1);
-    let s2 = sigmoid512(g2);
-
-    let sg0 = _mm512_mul_ph(g0, s0);
-    let sg1 = _mm512_mul_ph(g1, s1);
-    let sg2 = _mm512_mul_ph(g2, s2);
-
-    // write C with ldc_out (= N)
-    _mm512_storeu_ph(c.add(0 * ldc_out), _mm512_mul_ph(sg0, u0));
-    _mm512_storeu_ph(c.add(1 * ldc_out), _mm512_mul_ph(sg1, u1));
-    _mm512_storeu_ph(c.add(2 * ldc_out), _mm512_mul_ph(sg2, u2));
+    for row in 0..3 {
+        let gate = _mm512_loadu_ph(gate_acc.add(row * 32));
+        let up = _mm512_loadu_ph(up_acc.add(row * 32));
+        _mm512_storeu_ph(c.add(row * ldc_out), silu_mul_vector(gate, up));
+    }
 }
 #[cfg(test)]
 mod tests {

@@ -4,9 +4,11 @@
 use std::f16;
 use std::marker::PhantomData;
 use std::ops::{Add, Mul};
+use std::sync::Arc;
 
 use crate::kernel;
 use crate::kernel::common::matmul_params::MatMulParams;
+use crate::kernel::x86_64::f16_amx::prefill_projection::{PrefillProjection, MIN_ROWS};
 use crate::operators::assign::assign;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 use crate::operators::traits::MatMulTrait;
@@ -48,6 +50,7 @@ pub struct MatMul<T> {
     // 权重 panel 在 new() 中提前 pack，run() 中不 pack、不分配。
     packed_b: Box<[T]>, // [reduction_panels][output_panels][reduction_block * micro_cols]
     packed_panel_stride: usize, // reduction_block_cols * micro_tile_cols
+    shared_projection: Option<Arc<PrefillProjection>>,
 }
 
 impl<T> MatMul<T>
@@ -70,18 +73,54 @@ where
         k_max: usize,
         decode_only_flag: bool,
     ) -> Self {
+        Self::new_with_projection(
+            ptr1,
+            ptr2_b_nt_nxk,
+            output_ptr,
+            output_to_kv,
+            params,
+            m_max,
+            n_max,
+            k_max,
+            decode_only_flag,
+            false,
+        )
+    }
+
+    /// Select shared packing before the caller releases the original weights.
+    pub(crate) unsafe fn new_with_projection(
+        ptr1: *const T,
+        ptr2_b_nt_nxk: *const T,
+        output_ptr: *mut T,
+        output_to_kv: bool,
+        params: MatMulParams,
+        m_max: usize,
+        n_max: usize,
+        k_max: usize,
+        decode_only_flag: bool,
+        shared: bool,
+    ) -> Self {
+        let shared_projection = if shared && !decode_only_flag && m_max >= MIN_ROWS {
+            Self::pack_projection(ptr2_b_nt_nxk, n_max, k_max).map(Arc::new)
+        } else {
+            None
+        };
         let reduction_block_cols = params.column_step_macro.max(1);
         let micro_tile_cols = params.b_row_step_micro.max(1);
         let micro_tile_rows = params.a_row_step_micro.max(1);
         let m_max = m_max.div_ceil(micro_tile_rows) * micro_tile_rows;
         let packed_panel_stride = reduction_block_cols * micro_tile_cols;
-        let packed_b = Self::pack_b_panels(
-            ptr2_b_nt_nxk,
-            n_max,
-            k_max,
-            reduction_block_cols,
-            micro_tile_cols,
-        );
+        let packed_b = if shared_projection.is_some() {
+            Box::default()
+        } else {
+            Self::pack_b_panels(
+                ptr2_b_nt_nxk,
+                n_max,
+                k_max,
+                reduction_block_cols,
+                micro_tile_cols,
+            )
+        };
 
         Self {
             ptr1: ConstPtr { ptr: ptr1 },
@@ -96,6 +135,7 @@ where
             decode_only_flag,
             packed_b,
             packed_panel_stride,
+            shared_projection,
         }
     }
 
@@ -176,7 +216,29 @@ where
         thread_id: usize,
     ) {
         unsafe {
-            let active_input_rows = if self.decode_only_flag { lift_size } else { _total_size };
+            let active_input_rows = if self.decode_only_flag {
+                lift_size
+            } else {
+                _total_size
+            };
+
+            if let Some(projection) = &self.shared_projection {
+                debug_assert!(active_input_rows <= self.m_max);
+                let prefill_rows =
+                    if prefill_size.checked_add(decode_size) == Some(active_input_rows) {
+                        prefill_size
+                    } else {
+                        0
+                    };
+                self.run_projection(
+                    projection,
+                    active_input_rows,
+                    thread_num,
+                    thread_id,
+                    prefill_rows,
+                );
+                return;
+            }
 
             let output_cols = self.n_max;
             let reduction_cols = self.k_max;
@@ -187,19 +249,11 @@ where
             let micro_tile_rows = self.params.a_row_step_micro.max(1);
             let micro_tile_cols = self.params.b_row_step_micro.max(1);
 
-            // The micro-kernel runs fixed-size row/column tiles.
-            // 微内核按固定行/列 tile 计算。
-
-            // Pad active rows to the micro tile height; padded rows are harmless extra compute.
-            // 将实际行数补齐到微内核行数倍数；补齐行只是空算。
+            // Round up the tile grid. Only real rows have backing storage.
             let padded_input_rows = active_input_rows.div_ceil(micro_tile_rows) * micro_tile_rows;
 
-            // new() must reserve enough memory for the padded rows.
-            // new() 必须预留足够覆盖 padded rows 的内存。
             debug_assert!(padded_input_rows <= self.m_max);
 
-            // Macro blocks must align with micro tiles, so run() needs no tail micro-kernel.
-            // 宏块必须与微内核 tile 对齐，这样 run() 不需要额外 tail 微核。
             debug_assert!(input_block_rows % micro_tile_rows == 0);
 
             debug_assert!(output_cols % micro_tile_cols == 0);
@@ -244,7 +298,10 @@ where
                                     + (output_col_start + output_col_offset),
                             );
 
-                            for row_in_tile in 0..micro_tile_rows {
+                            let valid_rows =
+                                (active_input_rows - input_row_start - input_row_offset)
+                                    .min(micro_tile_rows);
+                            for row_in_tile in 0..valid_rows {
                                 let output_row = output_tile.add(row_in_tile * output_row_stride);
                                 for col_in_tile in 0..micro_tile_cols {
                                     *output_row.add(col_in_tile) = T::default();
@@ -276,7 +333,15 @@ where
                                         + (output_col_start + output_col_offset),
                                 );
 
-                                self.compute(input_tile, weight_panel_ptr, output_tile);
+                                let valid_rows =
+                                    (active_input_rows - input_row_start - input_row_offset)
+                                        .min(micro_tile_rows);
+                                self.compute_rows(
+                                    input_tile,
+                                    weight_panel_ptr,
+                                    output_tile,
+                                    valid_rows,
+                                );
                                 input_row_offset += micro_tile_rows;
                             }
 
@@ -290,6 +355,80 @@ where
     }
 }
 
+trait SharedProjection<T> {
+    unsafe fn pack_projection(
+        weight: *const T,
+        cols: usize,
+        depth: usize,
+    ) -> Option<PrefillProjection>;
+
+    unsafe fn run_projection(
+        &self,
+        projection: &PrefillProjection,
+        rows: usize,
+        threads: usize,
+        worker: usize,
+        prefill_rows: usize,
+    );
+}
+
+impl<T> SharedProjection<T> for MatMul<T> {
+    default unsafe fn pack_projection(
+        _: *const T,
+        _: usize,
+        _: usize,
+    ) -> Option<PrefillProjection> {
+        None
+    }
+
+    default unsafe fn run_projection(
+        &self,
+        _: &PrefillProjection,
+        _: usize,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) {
+        unreachable!("only FP16 prepares VNNI2 weights")
+    }
+}
+
+impl SharedProjection<f16> for MatMul<f16> {
+    unsafe fn pack_projection(
+        weight: *const f16,
+        cols: usize,
+        depth: usize,
+    ) -> Option<PrefillProjection> {
+        if !std::is_x86_feature_detected!("avx512fp16") || cols == 0 || depth == 0 {
+            return None;
+        }
+        PrefillProjection::pack(
+            std::slice::from_raw_parts(weight, cols * depth),
+            cols,
+            depth,
+        )
+    }
+
+    unsafe fn run_projection(
+        &self,
+        projection: &PrefillProjection,
+        rows: usize,
+        threads: usize,
+        worker: usize,
+        prefill_rows: usize,
+    ) {
+        projection.run_mixed(
+            self.ptr1.ptr,
+            None,
+            self.output_ptr.ptr,
+            rows,
+            prefill_rows,
+            threads,
+            worker,
+        );
+    }
+}
+
 /* ------------------ compute/compute2 default implementations ------------------ */
 /* ------------------ compute/compute2 默认实现 ------------------ */
 
@@ -298,11 +437,26 @@ where
     T: Copy + Add<Output = T> + Mul<Output = T>,
 {
     default fn compute(&self, input_ptr1: *const T, input_ptr2: *const T, output_ptr: *mut T) {
+        self.compute_rows(
+            input_ptr1,
+            input_ptr2,
+            output_ptr,
+            self.params.a_row_step_micro,
+        );
+    }
+
+    default fn compute_rows(
+        &self,
+        input_ptr1: *const T,
+        input_ptr2: *const T,
+        output_ptr: *mut T,
+        rows: usize,
+    ) {
         let call_param = MatMulParams {
             a_row_step_macro: self.k_max, // input row stride / 输入行距, lda = K
             b_row_step_macro: self.n_max, // output row stride / 输出行距, ldc = N
             column_step_macro: self.params.column_step_macro, // reduction block / 规约块
-            a_row_step_micro: self.params.a_row_step_micro, // micro rows / 微内核行数
+            a_row_step_micro: rows,       // micro rows / 微内核行数
             b_row_step_micro: self.params.b_row_step_micro, // micro cols / 微内核列数
         };
 
@@ -322,11 +476,26 @@ where
 
 impl MatMulTrait<f16> for MatMul<f16> {
     fn compute(&self, input_ptr1: *const f16, input_ptr2: *const f16, output_ptr: *mut f16) {
+        self.compute_rows(
+            input_ptr1,
+            input_ptr2,
+            output_ptr,
+            self.params.a_row_step_micro,
+        );
+    }
+
+    fn compute_rows(
+        &self,
+        input_ptr1: *const f16,
+        input_ptr2: *const f16,
+        output_ptr: *mut f16,
+        rows: usize,
+    ) {
         let call_param = MatMulParams {
             a_row_step_macro: self.k_max,
             b_row_step_macro: self.n_max,
             column_step_macro: self.params.column_step_macro,
-            a_row_step_micro: self.params.a_row_step_micro,
+            a_row_step_micro: rows,
             b_row_step_micro: self.params.b_row_step_micro,
         };
 
@@ -372,6 +541,43 @@ mod tests {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
+    }
+
+    #[test]
+    fn decode_matmul_only_writes_lifted_rows_in_partial_tile() {
+        const K: usize = 64;
+        const N: usize = 32;
+        let input = [1.0f16; 3 * K];
+        let weight = [1.0f16; N * K];
+        let params = MatMulParams {
+            a_row_step_macro: 3,
+            b_row_step_macro: N,
+            column_step_macro: K,
+            a_row_step_micro: 3,
+            b_row_step_micro: N,
+        };
+
+        for rows in [1, 2] {
+            let mut output = [7.0f16; 3 * N];
+            let matmul = unsafe {
+                MatMul::new(
+                    input.as_ptr(),
+                    weight.as_ptr(),
+                    output.as_mut_ptr(),
+                    false,
+                    params,
+                    rows,
+                    N,
+                    K,
+                    true,
+                )
+            };
+
+            matmul.run(8, 0, 8, rows, 1, 0);
+
+            assert!(output[..rows * N].iter().all(|&value| value == 64.0f16));
+            assert!(output[rows * N..].iter().all(|&value| value == 7.0f16));
+        }
     }
 
     #[test]

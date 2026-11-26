@@ -565,3 +565,102 @@ fn test_experts_merge_add_f16_tensor_api_k2_slot1_zero() {
         }
     }
 }
+
+#[test]
+fn test_compact_expert_pipeline_rebuilds_rows_for_smaller_batch() {
+    init_f16_tensor_test_runtime();
+
+    let (capacity, width, experts, top_k) = (4, 32, 4, 2);
+    let logits = Tensor::from_vec(
+        vec![capacity, experts],
+        vec![
+            1.0f16, 0.0, 1.0, 0.0,
+            0.0, 1.0, 1.0, 0.0,
+            1.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+        ],
+        "model.compact.router.output".into(),
+    );
+    let mut input_values = vec![0.0f16; capacity * width];
+    for token in 0..capacity {
+        input_values[token * width] = (token + 1) as f16;
+    }
+    let input = Tensor::from_vec(vec![capacity, width], input_values, "model.compact.input.output".into());
+    let residual = Tensor::zeros(vec![capacity, width], "model.compact.residual.output".into());
+    let weights = |name: &str, scale: bool| {
+        let mut values = vec![0.0f16; experts * width * width];
+        for expert in 0..experts {
+            values[expert * width * width] = if scale { (expert + 1) as f16 } else { 1.0 };
+        }
+        Tensor::from_vec(vec![experts, width, width], values, name.into())
+    };
+    let gate = weights("model.compact.gate.weight", false);
+    let up_weights = weights("model.compact.up.weight", false);
+    let down_weights = weights("model.compact.down.weight", true);
+    let params = MatMulParams {
+        a_row_step_macro: 3,
+        b_row_step_macro: width,
+        column_step_macro: width,
+        a_row_step_micro: 3,
+        b_row_step_micro: width,
+    };
+    let routing = logits.topk_norm(experts, top_k, false, "model.compact.routing".into());
+    let up = input.experts_matmul_silu_mul_matmul(
+        &gate, &up_weights, routing, params, false, "model.compact.up".into(),
+    );
+    let down = up.experts_matmul_mul(
+        &down_weights, routing, top_k, params, false, "model.compact.down".into(),
+    );
+    let merged = down.experts_merge_add(&residual, routing, false, "model.compact.output".into());
+    assert_eq!(up.shape, vec![capacity * top_k, width]);
+    assert_eq!(down.shape, vec![capacity * top_k, width]);
+
+    let queue = f16::take_operator_queue();
+    for (prefill, decode) in [(2, 1), (0, 1)] {
+        let active_tokens = prefill + decode;
+        if active_tokens == 1 {
+            // Change the first token's experts so its compact rows move.
+            unsafe {
+                logits.data.copy_from_nonoverlapping([0.0f16, 1.0, 0.0, 1.0].as_ptr(), experts);
+            }
+        }
+        for op in &queue {
+            for tid in 0..2 {
+                op.run(
+                    prefill,
+                    decode,
+                    active_tokens,
+                    active_tokens,
+                    2,
+                    tid,
+                    &[],
+                    &mut Vec::new(),
+                );
+            }
+        }
+
+        let expert_scales = if active_tokens == 3 {
+            [2.0, 2.5, 2.0]
+        } else {
+            [3.0, 0.0, 0.0]
+        };
+        for (token, scale) in expert_scales.into_iter().take(active_tokens).enumerate() {
+            let value = (token + 1) as f32;
+            let expected = silu_f32(value) * value * scale;
+            let actual = unsafe { *merged.data.add(token * width) } as f32;
+            assert!((actual - expected).abs() < 0.05, "token {token}: {actual} vs {expected}");
+        }
+
+        // The first two rows belong to expert 0 on the first pass and to
+        // experts 1 and 3 on the second pass.
+        let expected_down = if active_tokens == 3 {
+            [silu_f32(1.0) * 0.5, silu_f32(3.0) * 1.5]
+        } else {
+            [silu_f32(1.0), silu_f32(1.0) * 2.0]
+        };
+        for (row, expected) in expected_down.into_iter().enumerate() {
+            let actual = unsafe { *down.data.add(row * width) } as f32;
+            assert!((actual - expected).abs() < 0.02, "row {row}: {actual} vs {expected}");
+        }
+    }
+}

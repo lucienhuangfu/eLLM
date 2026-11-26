@@ -42,6 +42,16 @@ pub trait AttentionTrait<T> {
 pub trait MatMulTrait<T> {
     fn compute(&self, input_ptr1: *const T, input_ptr2: *const T, output_ptr: *mut T);
 
+    fn compute_rows(
+        &self,
+        input_ptr1: *const T,
+        input_ptr2: *const T,
+        output_ptr: *mut T,
+        _rows: usize,
+    ) {
+        self.compute(input_ptr1, input_ptr2, output_ptr);
+    }
+
     fn compute2(
         &self,
         _input_ptr1: *const T,

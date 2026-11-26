@@ -44,6 +44,9 @@ where
         row_count: usize,
         col_count: usize,
     ) -> AttentionScratchSlice<'_, T> {
+        debug_assert!(row_count <= self.running_max_stride);
+        debug_assert!(row_count <= self.running_denom_stride);
+        debug_assert!(col_count <= self.scores_stride);
         unsafe {
             let running_max = std::slice::from_raw_parts_mut(
                 self.running_max_pool

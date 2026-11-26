@@ -20,25 +20,64 @@ The focus here is on scheduling structure, tensor organization, and parallel spl
 
 ## Experimental blocked BRGEMM backend
 
-Set `ELLM_ATTENTION_BACKEND=brgemm` to use the experimental `f16` attention
-backend. It does **not** call SGLang. eLLM owns tensor addressing, VNNI packing,
-causal masking, online softmax, and static scheduling; only LibTorch's low-level
-half BRGEMM microkernel is loaded dynamically. Q/K/V, softmax probabilities,
-and output remain `f16`; QK scores and the P×V accumulator are `f32`. Each GQA
-KV head is pre-packed once into the BRGEMM VNNI layouts and shared by its eight
-Q heads, then reused across all column blocks instead of repacking each block
-for QK and P×V.
+The `brgemm` backend implements blocked FP16 attention in Rust, including
+VNNI packing, causal masking, online softmax, and static scheduling.
+Q/K/V, softmax probabilities, and output use FP16. QK scores and the P×V
+accumulator use FP32. The worker threads share each packed GQA K/V head across
+its query heads and reuse it across column blocks.
 
 The reference source is available through the local
 [`third_party/sglang`](https://github.com/lucienhuangfu/eLLM/tree/main/third_party/sglang) link, primarily
 [`flash_attn.h`](https://github.com/lucienhuangfu/eLLM/blob/main/third_party/sglang/sgl-kernel/csrc/cpu/flash_attn.h)
 and [`extend.cpp`](https://github.com/lucienhuangfu/eLLM/blob/main/third_party/sglang/sgl-kernel/csrc/cpu/extend.cpp).
-The row/column block sizes follow SGLang's CPU extend-attention choices. The
-default remains eLLM's native kernel, including its fused GQA8 path. The BRGEMM
-backend requires AMX-FP16 and `libtorch_cpu.so`; otherwise it falls back to
-native attention. Do not set `ONEDNN_MAX_CPU_ISA=AVX512_CORE_BF16` or
-`DNNL_MAX_CPU_ISA=AVX512_CORE_BF16`, because those settings disable the required
-AMX-FP16 microkernel. `ELLM_LIBTORCH_CPU_PATH` can override the library path.
+The row and column block sizes follow SGLang's CPU extend-attention choices.
+The default `brgemm` backend requires an AVX-512 FP16 build. It uses AMX-FP16
+for larger GEMM tiles when the OS grants tile access. AVX-512 handles smaller
+tiles, tails, and hosts without AMX-FP16. Set `ELLM_ATTENTION_BACKEND=native`
+to select native attention.
+
+The hybrid kernel lives in `src/kernel/x86_64/f16_amx/brgemm_attention.rs`.
+Its working layout packs adjacent FP16 pairs along the reduction dimension
+and accumulates into FP32. Other operators have different packed layouts.
+
+For extending AMX to other operators, benchmark these cases separately:
+
+| Candidate | Suitable workload and integration cost |
+| --- | --- |
+| QKV projection and attention output projection | Full prefill row blocks have a shared activation matrix and static weights. Pack weights once in the AMX layout, then validate Q/K RMS and RoPE, KV positions, and the output residual. |
+| MoE gate/up and down projections | Prefill can provide enough rows per expert to amortize token gather. Keep gate/up activation fusion and down scaling. Select AMX by rows routed to each expert. |
+| Router and LM head | Consider large prefill batches or many concurrent sampled rows. Benchmark together with top-k, since materializing logits can offset GEMM gains. |
+
+Single-token decode and short expert tails are better suited to the existing
+AVX-512 GEMV or small-tile kernels until measurements show a crossover.
+
+### Output projection experiment
+
+`ELLM_AMX_PROJECTIONS` controls O projection together with the other
+projections. The default shares one VNNI2 layout, uses AMX for eligible prefill
+rows, and handles decode with AVX-512. Set it to `0` for the legacy path.
+The AMX path accumulates in FP32 and adds the residual before the final FP16
+conversion, so its rounding can differ from AVX-512 FP16.
+
+Run the projection-only comparison with:
+
+```bash
+cargo test --release --offline --lib benchmark_matmul_add_prefill -- \
+  --ignored --nocapture
+```
+
+The benchmark uses the Qwen3-Coder-30B projection dimensions `K=4096` and
+`N=2048`, measures the median of nine warmed iterations and excludes weight
+packing. A 12-worker run measured 0.285 vs 0.148 ms at 8 rows, 1.146 vs
+0.361 ms at 32 rows, and 3.716 vs 1.162 ms at 128 rows (AVX-512 vs AMX).
+
+In a Qwen3-Coder-30B run with the same 89-token prompt, 12 workers, greedy
+sampling and BRGEMM attention in both cases, first-token latency was 835 ms
+with the AVX-512 projection and 651 ms with the AMX projection. Both answers
+explained the density of ice correctly. The generated sequences differed,
+so the total generation times are not a paired decode throughput measure.
+This is one end-to-end pair. Enabling the second format adds 752 MiB of
+packed projection weights for the first 47 layers of this model.
 
 ---
 

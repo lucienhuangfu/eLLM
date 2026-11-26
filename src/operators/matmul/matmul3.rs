@@ -4,8 +4,10 @@
 use std::f16;
 use std::marker::PhantomData;
 use std::ops::{Add, Mul, Sub};
+use std::sync::Arc;
 
 use crate::kernel::common::matmul_params::MatMulParams;
+use crate::kernel::x86_64::f16_amx::prefill_projection::{PrefillProjection, MIN_ROWS};
 use crate::num_traits::{FromNumber, Sqrt};
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 
@@ -112,6 +114,7 @@ pub struct MatMul3<T> {
     packed_k: Box<[T]>,
     packed_v: Box<[T]>,
     packed_panel_stride: usize,
+    shared_heads: Option<Arc<[PrefillProjection]>>,
 }
 
 impl<T> MatMul3<T>
@@ -151,6 +154,68 @@ where
     where
         T: Send + 'static,
     {
+        Self::new_with_projection(
+            hidden_ptr,
+            q_weight_ptr_nt,
+            q_state_ptr,
+            k_weight_ptr_nt,
+            k_state_ptr,
+            v_weight_ptr_nt,
+            v_state_ptr,
+            q_norm_weight,
+            k_norm_weight,
+            rope_ptr,
+            sequence_length,
+            batch_size,
+            kv_head_num,
+            group_num,
+            head_dim,
+            use_qk_norm,
+            m_row,
+            col,
+            a_row_step_macro,
+            b_row_step_macro,
+            column_step_macro,
+            a_row_step_micro,
+            b_row_step_micro,
+            false,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn new_with_projection(
+        hidden_ptr: *const T,
+        q_weight_ptr_nt: *const T, // Wq_nt[query_cols, reduction_cols]
+        q_state_ptr: *mut T,
+        k_weight_ptr_nt: *const T, // Wk_nt[key_value_cols, reduction_cols]
+        k_state_ptr: *mut T,
+        v_weight_ptr_nt: *const T, // Wv_nt[key_value_cols, reduction_cols]
+        v_state_ptr: *mut T,
+        q_norm_weight: *const T,
+        k_norm_weight: *const T,
+        rope_ptr: *const T,
+        sequence_length: usize,
+        batch_size: usize,
+        // GQA dimensions.
+        // GQA 维度信息。
+        kv_head_num: usize,
+        group_num: usize,
+        head_dim: usize,
+        use_qk_norm: bool,
+        m_row: usize,
+        col: usize,
+        // b_q_row: usize,
+        // b_kv_row: usize,
+        a_row_step_macro: usize,
+        b_row_step_macro: usize,
+        column_step_macro: usize,
+        a_row_step_micro: usize,
+        b_row_step_micro: usize,
+        shared: bool,
+    ) -> Self
+    where
+        T: Send + 'static,
+    {
         let reduction_block_cols = column_step_macro.max(1);
         let micro_tile_cols = b_row_step_micro.max(1);
         let packed_panel_stride = reduction_block_cols * micro_tile_cols;
@@ -165,26 +230,53 @@ where
         // Q/K 在后台线程并行打包，V 在当前线程。
         struct SendFn<T>(Box<dyn FnOnce() -> Box<[T]>>);
         unsafe impl<T> Send for SendFn<T> {}
-        impl<T> SendFn<T> { fn call(self) -> Box<[T]> { (self.0)() } }
+        impl<T> SendFn<T> {
+            fn call(self) -> Box<[T]> {
+                (self.0)()
+            }
+        }
         struct SendBox<T>(T);
         unsafe impl<T> Send for SendBox<T> {}
 
-        let q_addr = q_weight_ptr_nt;
-        let k_addr = k_weight_ptr_nt;
-        let v_addr = v_weight_ptr_nt;
-        let kc = reduction_block_cols;
-        let nr = micro_tile_cols;
-        let col_v = col;
-        let nq_v = nq;
-        let nkv_v = nkv;
+        let shared_heads = if shared && m_row >= MIN_ROWS {
+            Self::pack_heads(
+                [
+                    (v_weight_ptr_nt, nkv),
+                    (k_weight_ptr_nt, nkv),
+                    (q_weight_ptr_nt, nq),
+                ],
+                head_dim,
+                col,
+            )
+            .map(Arc::from)
+        } else {
+            None
+        };
+        let (packed_q, packed_k, packed_v) = if shared_heads.is_some() {
+            (Box::default(), Box::default(), Box::default())
+        } else {
+            let q_addr = q_weight_ptr_nt;
+            let k_addr = k_weight_ptr_nt;
+            let v_addr = v_weight_ptr_nt;
+            let kc = reduction_block_cols;
+            let nr = micro_tile_cols;
+            let col_v = col;
+            let nq_v = nq;
+            let nkv_v = nkv;
 
-        let task_q = SendFn(Box::new(move || Self::pack_b_panels(q_addr, nq_v, col_v, kc, nr)));
-        let task_k = SendFn(Box::new(move || Self::pack_b_panels(k_addr, nkv_v, col_v, kc, nr)));
-        let qh = std::thread::spawn(move || SendBox(task_q.call()));
-        let kh = std::thread::spawn(move || SendBox(task_k.call()));
-        let packed_v = Self::pack_b_panels(v_addr, nkv_v, col_v, kc, nr);
-        let packed_q = qh.join().unwrap().0;
-        let packed_k = kh.join().unwrap().0;
+            let task_q = SendFn(Box::new(move || {
+                Self::pack_b_panels(q_addr, nq_v, col_v, kc, nr)
+            }));
+            let task_k = SendFn(Box::new(move || {
+                Self::pack_b_panels(k_addr, nkv_v, col_v, kc, nr)
+            }));
+            let qh = std::thread::spawn(move || SendBox(task_q.call()));
+            let kh = std::thread::spawn(move || SendBox(task_k.call()));
+            let packed_v = Self::pack_b_panels(v_addr, nkv_v, col_v, kc, nr);
+            let packed_q = qh.join().unwrap().0;
+            let packed_k = kh.join().unwrap().0;
+            (packed_q, packed_k, packed_v)
+        };
 
         Self {
             hidden_ptr: ConstPtr { ptr: hidden_ptr },
@@ -216,6 +308,7 @@ where
             packed_k,
             packed_v,
             packed_panel_stride,
+            shared_heads,
         }
     }
 
@@ -537,7 +630,11 @@ where
 
     #[inline(always)]
     fn can_use_prefill_row_tiles(&self, row_map: &[(usize, usize, usize)]) -> bool {
-        if self.batch_size != 1 || row_map.len() < self.params.a_row_step_micro.max(1) {
+        if self.batch_size != 1
+            || self.params.a_row_step_micro != 3
+            || self.params.b_row_step_micro != 32
+            || row_map.len() < 3
+        {
             return false;
         }
         row_map
@@ -750,6 +847,22 @@ where
             if row_count == 0 || thread_id >= thread_num || thread_num == 0 {
                 return;
             }
+            if let Some(heads) = &self.shared_heads {
+                let prefill_rows = if attention_list.is_empty() {
+                    0
+                } else {
+                    prefill_size
+                };
+                self.run_shared_heads(
+                    heads,
+                    &row_map,
+                    prefill_rows,
+                    attention_list.is_empty(),
+                    thread_num,
+                    thread_id,
+                );
+                return;
+            }
             if !attention_list.is_empty() && self.can_use_prefill_row_tiles(&row_map) {
                 self.run_prefill_row_tiled(row_count, thread_num, thread_id);
                 return;
@@ -828,6 +941,158 @@ where
                 }
             }
         }
+    }
+}
+
+trait SharedHeads<T> {
+    fn pack_heads(
+        weights: [(*const T, usize); 3],
+        width: usize,
+        depth: usize,
+    ) -> Option<Vec<PrefillProjection>>;
+
+    unsafe fn run_shared_heads(
+        &self,
+        heads: &[PrefillProjection],
+        rows: &[(usize, usize, usize)],
+        prefill_rows: usize,
+        rope_at_zero: bool,
+        threads: usize,
+        worker: usize,
+    );
+}
+
+impl<T> SharedHeads<T> for MatMul3<T> {
+    default fn pack_heads(
+        _: [(*const T, usize); 3],
+        _: usize,
+        _: usize,
+    ) -> Option<Vec<PrefillProjection>> {
+        None
+    }
+
+    default unsafe fn run_shared_heads(
+        &self,
+        _: &[PrefillProjection],
+        _: &[(usize, usize, usize)],
+        _: usize,
+        _: bool,
+        _: usize,
+        _: usize,
+    ) {
+        unreachable!("only FP16 prepares VNNI2 weights")
+    }
+}
+
+impl SharedHeads<f16> for MatMul3<f16> {
+    fn pack_heads(
+        weights: [(*const f16, usize); 3],
+        width: usize,
+        depth: usize,
+    ) -> Option<Vec<PrefillProjection>> {
+        if !std::is_x86_feature_detected!("amx-fp16")
+            || !std::is_x86_feature_detected!("avx512fp16")
+            || width == 0
+            || depth == 0
+        {
+            return None;
+        }
+        let mut heads = Vec::new();
+        for (weight, cols) in weights {
+            if cols == 0 {
+                return None;
+            }
+            let weight = unsafe { std::slice::from_raw_parts(weight, cols * depth) };
+            for head in weight.chunks_exact(width * depth) {
+                heads.push(PrefillProjection::pack(head, width, depth)?);
+            }
+        }
+        Some(heads)
+    }
+
+    unsafe fn run_shared_heads(
+        &self,
+        heads: &[PrefillProjection],
+        rows: &[(usize, usize, usize)],
+        prefill_rows: usize,
+        rope_at_zero: bool,
+        threads: usize,
+        worker: usize,
+    ) {
+        const ROW_BLOCK: usize = 128;
+        thread_local! {
+            static TILE: std::cell::RefCell<Vec<f16>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let query_heads = self.kv_head_num * self.group_num;
+        let cache_cols = self.kv_head_num * self.head_dim;
+        let query_cols = query_heads * self.head_dim;
+        let amx_ready = prefill_rows >= MIN_ROWS && PrefillProjection::amx_ready();
+
+        TILE.with(|tile| {
+            let mut tile = tile.borrow_mut();
+            tile.resize(rows.len().min(ROW_BLOCK) * self.head_dim, 0.0);
+            // A worker owns each complete head through projection, norm/RoPE and scatter.
+            for task in (worker..heads.len()).step_by(threads) {
+                let (path, _, head) =
+                    Self::path_task(1, self.kv_head_num, query_heads, task).unwrap();
+                let projection = &heads[task];
+                let mut begin = 0;
+                while begin < rows.len() {
+                    let first = rows[begin].0;
+                    let is_prefill = first < prefill_rows;
+                    let mut end = begin + 1;
+                    while end < rows.len()
+                        && end - begin < ROW_BLOCK
+                        && rows[end].0 == first + end - begin
+                        && (rows[end].0 < prefill_rows) == is_prefill
+                    {
+                        end += 1;
+                    }
+                    let input = self.hidden_ptr.ptr.add(first * self.col);
+                    let count = end - begin;
+                    if is_prefill && amx_ready && count >= MIN_ROWS {
+                        projection.run_packed(input, None, tile.as_mut_ptr(), count, 1, 0);
+                    } else {
+                        projection.run_packed_avx(input, None, tile.as_mut_ptr(), count, 1, 0);
+                    }
+                    for (offset, &(token, batch, pos)) in rows[begin..end].iter().enumerate() {
+                        let cache_offset = (pos * self.batch_size + batch) * cache_cols;
+                        let (dst, norm) = match path {
+                            KqvPath::V => (self.v_state_ptr.ptr.add(cache_offset), None),
+                            KqvPath::K => (
+                                self.k_state_ptr.ptr.add(cache_offset),
+                                Some(self.k_norm_weight.ptr),
+                            ),
+                            KqvPath::Q => (
+                                self.q_state_ptr.ptr.add(token * query_cols),
+                                Some(self.q_norm_weight.ptr),
+                            ),
+                        };
+                        let dst = dst.add(head * self.head_dim);
+                        dst.copy_from_nonoverlapping(
+                            tile.as_ptr().add(offset * self.head_dim),
+                            self.head_dim,
+                        );
+                        if let Some(norm) = norm {
+                            let rope_pos = if rope_at_zero { 0 } else { pos };
+                            let rope = self.rope_ptr.ptr.add(rope_pos * self.head_dim);
+                            if self.use_qk_norm {
+                                self.compute_norm_rope(
+                                    dst,
+                                    norm,
+                                    rope,
+                                    self.head_dim,
+                                    1e-6f32 as f16,
+                                );
+                            } else {
+                                rotate_half_rope(dst, rope, self.head_dim);
+                            }
+                        }
+                    }
+                    begin = end;
+                }
+            }
+        });
     }
 }
 
@@ -1246,14 +1511,16 @@ mod tests {
     }
 
     fn ref_post_process_f32(m: usize, n: usize, c: &mut [f32], rope: &[f32], head_dim: usize) {
-        let eps = 1e-6;
-        unsafe {
-            for i in 0..m {
-                for h_base in (0..n).step_by(head_dim) {
-                    let ptr = c.as_mut_ptr().add(i * n + h_base);
-                    let rope_ptr = rope.as_ptr().add(h_base);
-                    rms_norm_unit(ptr, ptr, head_dim, eps);
-                    complex_mul(ptr, rope_ptr, ptr, head_dim);
+        for (row, position) in c[..m * n].chunks_exact_mut(n).zip(rope.chunks_exact(head_dim)) {
+            for head in row.chunks_exact_mut(head_dim) {
+                let sum_sq: f32 = head.iter().map(|value| value * value).sum();
+                let scale = (sum_sq / head_dim as f32 + 1e-6).sqrt().recip();
+                let (first, second) = head.split_at_mut(head_dim / 2);
+                for (index, (left, right)) in first.iter_mut().zip(second).enumerate() {
+                    let (cos, sin) = (position[2 * index], position[2 * index + 1]);
+                    let (a, b) = (*left * scale, *right * scale);
+                    *left = a * cos - b * sin;
+                    *right = b * cos + a * sin;
                 }
             }
         }
@@ -1329,6 +1596,109 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
+    fn qkv_mixed_then_decode_write_only_mapped_cache_rows() {
+        const WIDTH: usize = 64;
+        const SEQUENCE: usize = 16;
+        const BATCH: usize = 2;
+        const MARKER: f16 = 42.0;
+        let mut input = [0.0f16; 9 * WIDTH];
+        for (row, values) in input.chunks_exact_mut(WIDTH).enumerate() {
+            values[0] = (row + 1) as f16;
+        }
+
+        let weight = |scale| {
+            let mut values = [0.0f16; WIDTH * WIDTH];
+            values[0] = scale;
+            values
+        };
+        let (q_weight, k_weight, v_weight) = (weight(1.0), weight(2.0), weight(3.0));
+        let mut rope = [0.0f16; SEQUENCE * WIDTH];
+        for row in rope.chunks_exact_mut(WIDTH) {
+            for pair in row.chunks_exact_mut(2) {
+                pair[0] = 1.0;
+            }
+        }
+        for shared in [false, true] {
+            let mut q = [MARKER; 9 * WIDTH];
+            let mut k = [MARKER; SEQUENCE * BATCH * WIDTH];
+            let mut v = k;
+            let op = MatMul3::new_with_projection(
+                input.as_ptr(),
+                q_weight.as_ptr(),
+                q.as_mut_ptr(),
+                k_weight.as_ptr(),
+                k.as_mut_ptr(),
+                v_weight.as_ptr(),
+                v.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                rope.as_ptr(),
+                SEQUENCE,
+                BATCH,
+                1,
+                1,
+                WIDTH,
+                false,
+                9,
+                WIDTH,
+                3,
+                64,
+                64,
+                3,
+                32,
+                shared,
+            );
+            let slice = |batch_index, next_sequence_index, token_start_index, length| SequenceSlice {
+                batch_index,
+                next_sequence_index,
+                token_start_index,
+                length,
+                last_token_flag: true,
+                lift_index: batch_index,
+            };
+            let mut cache = [None; SEQUENCE * BATCH];
+
+            for (prefill, decode, slices) in [
+                (8, 1, vec![slice(0, 1, 0, 8), slice(1, 4, 8, 1)]),
+                (0, 2, vec![slice(0, 9, 0, 1), slice(1, 5, 1, 1)]),
+            ] {
+                // Use fresh query markers while preserving the previous cache contents.
+                q.fill(MARKER);
+                for worker in 0..3 {
+                    op.run(prefill, decode, prefill + decode, &slices, 3, worker);
+                }
+                for slice in slices {
+                    for offset in 0..slice.length {
+                        let token = slice.token_start_index + offset;
+                        let position = (slice.next_sequence_index + offset) * BATCH + slice.batch_index;
+                        cache[position] = Some((token + 1) as f16);
+                    }
+                }
+                for (row, values) in q.chunks_exact(WIDTH).enumerate() {
+                    if row < prefill + decode {
+                        assert_eq!(values[0], (row + 1) as f16);
+                        assert!(values[1..].iter().all(|&value| value == 0.0));
+                    } else {
+                        assert!(values.iter().all(|&value| value == MARKER));
+                    }
+                }
+                for (row, expected) in cache.iter().enumerate() {
+                    for (output, scale) in [(&k, 2.0f16), (&v, 3.0f16)] {
+                        let values = &output[row * WIDTH..(row + 1) * WIDTH];
+                        if let Some(value) = expected {
+                            assert_eq!(values[0], *value * scale);
+                            assert!(values[1..].iter().all(|&value| value == 0.0));
+                        } else {
+                            assert!(values.iter().all(|&value| value == MARKER));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_matmul3_qkv_f32_72_rows() {
         let m = 72;
         let k = 256;
@@ -1356,7 +1726,7 @@ mod tests {
 
         let q_norm = vec![1.0f32; head_dim];
         let k_norm = vec![1.0f32; head_dim];
-        let mut rope = vec![1.0f32; n_q.max(n_kv)];
+        let mut rope = vec![0.0f32; m * head_dim];
 
         for i in 0..m * k {
             a[i] = (i % 100) as f32 * 0.01;
@@ -1377,8 +1747,11 @@ mod tests {
                 wv_nt[j * k + kk] = ((idx_old + 3) % 7) as f32 * 0.01;
             }
         }
-        for i in 0..rope.len() {
-            rope[i] = 1.0;
+        for (row, position) in rope.chunks_exact_mut(head_dim).enumerate() {
+            for (pair, values) in position.chunks_exact_mut(2).enumerate() {
+                let angle = row as f32 * (pair + 1) as f32 / head_dim as f32;
+                (values[1], values[0]) = angle.sin_cos();
+            }
         }
 
         unsafe {
@@ -1408,7 +1781,16 @@ mod tests {
                 32,              // b_row_step_micro
             );
 
-            matmul.run(m, 0, 0, EMPTY_SLICES, 1, 0);
+            let slices = [SequenceSlice {
+                batch_index: 0,
+                next_sequence_index: 0,
+                token_start_index: 0,
+                length: m,
+                last_token_flag: true,
+                lift_index: 0,
+            }];
+            assert!(matmul.can_use_prefill_row_tiles(&matmul.build_row_map(m, 0, &slices)));
+            matmul.run(m, 0, m, &slices, 1, 0);
 
             // reference（从 W_nt 计算）
             ref_matmul_f32_from_wnt(m, k, n_q, &a, &wq_nt, &mut cq_ref);

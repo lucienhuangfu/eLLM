@@ -62,11 +62,44 @@ where
                         &barrier,
                         thread_num,
                         thread_id,
-                        shutdown,
+                        &shutdown,
+                        None::<&fn() -> bool>,
                     );
                 })
                 .expect("failed to spawn worker thread");
         }
+    }
+
+    /// Run scheduled batches to completion, checking the stop condition between batches.
+    pub fn run_until(self, stop: impl Fn() -> bool + Sync) {
+        let barrier = SpinBarrier::new(self.thread_num);
+        std::thread::scope(|scope| {
+            for thread_id in 1..self.thread_num {
+                let pool = &self;
+                let barrier = &barrier;
+                let stop = &stop;
+                scope.spawn(move || {
+                    Self::run_worker(
+                        Arc::clone(&pool.scheduler),
+                        &pool.operator_queue,
+                        barrier,
+                        pool.thread_num,
+                        thread_id,
+                        &pool.shutdown,
+                        Some(stop),
+                    );
+                });
+            }
+            Self::run_worker(
+                Arc::clone(&self.scheduler),
+                &self.operator_queue,
+                &barrier,
+                self.thread_num,
+                0,
+                &self.shutdown,
+                Some(&stop),
+            );
+        });
     }
 
     fn run_worker(
@@ -75,25 +108,28 @@ where
         barrier: &SpinBarrier,
         thread_num: usize,
         thread_id: usize,
-        shutdown: Arc<AtomicBool>,
+        shutdown: &AtomicBool,
+        stop: Option<&impl Fn() -> bool>,
     ) {
         let mut wait = AdaptiveWait::default();
 
-        while !shutdown.load(Ordering::Acquire) {
+        loop {
             if thread_id == 0 {
-                if !scheduler.schedule_batch() {
-                    wait.wait(|| shutdown.load(Ordering::Acquire) || scheduler.schedule_batch());
-                    continue;
-                }
-            } else {
-                wait.wait(|| shutdown.load(Ordering::Acquire) || scheduler.has_work());
+                wait.wait(|| {
+                    if stop.is_some_and(|should_stop| should_stop()) {
+                        shutdown.store(true, Ordering::Release);
+                        return true;
+                    }
+                    scheduler.schedule_batch()
+                });
             }
 
+            // Publish the completed schedule (or shutdown) to all workers.
+            barrier.wait();
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
 
-            barrier.wait();
             scheduler.with_task(|task| {
                 Self::execute_operators(
                     &scheduler,
@@ -105,12 +141,6 @@ where
                 );
             });
             barrier.wait();
-
-            if thread_id == 0 {
-                scheduler.with_task_mut(|task| {
-                    task.reset();
-                });
-            }
         }
     }
 
@@ -219,6 +249,20 @@ mod tests {
         });
 
         assert!(!scheduler.has_work());
+    }
+
+    #[test]
+    fn run_until_observes_completed_rounds_and_joins_workers() {
+        use crate::operators::fake_echo::FakeEcho;
+
+        let mut sequences = [7usize, 0, 0, 0];
+        let slots = Arc::new(SharedMut::new(vec![prefill_state(0, 1)]));
+        let scheduler = Arc::new(Scheduler::new(1, 1, 2, Arc::clone(&slots)));
+        let echo = FakeEcho::new(sequences.as_mut_ptr(), 4, 99, vec![11, 12]);
+        ExecutorPool::<f32>::new(vec![Operator::FakeEcho(echo)], scheduler, 2)
+            .run_until(|| slots.with(|slots| slots[0].phase == Phase::Eos));
+
+        assert_eq!(sequences, [7, 11, 12, 99]);
     }
 
     #[test]

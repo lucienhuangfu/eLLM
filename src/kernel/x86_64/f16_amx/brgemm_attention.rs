@@ -1,8 +1,8 @@
-//! Blocked fp16 attention using LibTorch's low-level CPU BRGEMM primitive.
-//!
-//! This is an eLLM kernel: it owns packing, causal masking, online softmax and
-//! scheduling.  LibTorch is loaded dynamically only for its half GEMM microkernel.
+//! Blocked FP16 attention with AMX-FP16 GEMM tiles, an AVX-512 fallback,
+//! and FP32 accumulation.
 
+pub use super::matmul_vnni2::available;
+use super::matmul_vnni2::packed_gemm;
 use std::arch::x86_64::{
     __m512, _mm256_storeu_si256, _mm512_add_ps, _mm512_castsi512_ps, _mm512_cmp_ps_mask,
     _mm512_cvtps_ph, _mm512_cvttps_epi32, _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_mask_mov_epi32,
@@ -14,106 +14,8 @@ use std::arch::x86_64::{
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f16;
-use std::ffi::{c_char, c_void, CString};
-use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-
-type BrgemmFn = unsafe extern "C" fn(
-    i64,
-    i64,
-    i64,
-    i64,
-    i64,
-    i64,
-    bool,
-    *const f16,
-    *const f16,
-    *mut f32,
-    bool,
-);
-
-unsafe extern "C" {
-    fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-}
-
-const RTLD_NOW: i32 = 2;
-const BRGEMM_SYMBOL: &str = "_ZN2at6native7cpublas6brgemmEllllllbPKN3c104HalfES5_Pfb";
-const DEFAULT_LIBTORCH_CPU: &str =
-    "/usr/local/lib/python3.12/dist-packages/torch/lib/libtorch_cpu.so";
-
-static BRGEMM: OnceLock<Option<BrgemmFn>> = OnceLock::new();
-
-fn python_libtorch_candidates(root: &Path, candidates: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    let mut python_dirs = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("python"))
-        })
-        .collect::<Vec<_>>();
-    python_dirs.sort();
-
-    for python_dir in python_dirs.into_iter().rev() {
-        for packages_dir in ["site-packages", "dist-packages"] {
-            let candidate = python_dir
-                .join(packages_dir)
-                .join("torch/lib/libtorch_cpu.so");
-            if candidate.is_file() {
-                candidates.push(candidate);
-            }
-        }
-    }
-}
-
-fn libtorch_candidates() -> Vec<PathBuf> {
-    if let Some(path) = std::env::var_os("ELLM_LIBTORCH_CPU_PATH") {
-        return vec![PathBuf::from(path)];
-    }
-
-    let mut candidates = vec![PathBuf::from(DEFAULT_LIBTORCH_CPU)];
-    if let Some(home_dir) = std::env::var_os("HOME") {
-        python_libtorch_candidates(&PathBuf::from(home_dir).join(".local/lib"), &mut candidates);
-    }
-    for root in ["/usr/local/lib", "/usr/lib", "/opt"] {
-        python_libtorch_candidates(Path::new(root), &mut candidates);
-    }
-    candidates.push(PathBuf::from("libtorch_cpu.so"));
-    candidates.dedup();
-    candidates
-}
-
-fn load_brgemm() -> Option<BrgemmFn> {
-    *BRGEMM.get_or_init(|| unsafe {
-        let symbol = CString::new(BRGEMM_SYMBOL).unwrap();
-        for path in libtorch_candidates() {
-            let Ok(path) = CString::new(path.as_os_str().as_encoded_bytes()) else {
-                continue;
-            };
-            let handle = dlopen(path.as_ptr(), RTLD_NOW);
-            if handle.is_null() {
-                continue;
-            }
-            let address = dlsym(handle, symbol.as_ptr());
-            if !address.is_null() {
-                return Some(std::mem::transmute::<*mut c_void, BrgemmFn>(address));
-            }
-        }
-        None
-    })
-}
-
-pub fn available() -> bool {
-    let isa_limited = ["ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some());
-    !isa_limited && std::is_x86_feature_detected!("amx-fp16") && load_brgemm().is_some()
-}
 
 #[derive(Default)]
 struct Workspace {
@@ -136,7 +38,6 @@ struct PackedKvKey {
     v_stride: usize,
     total_cols: usize,
     head_size: usize,
-    fingerprint: [u16; 8],
 }
 
 struct PackedKv {
@@ -153,6 +54,7 @@ type PackedKvSlot = OnceLock<Arc<PackedKv>>;
 #[derive(Default)]
 pub struct SharedCache {
     slots: Mutex<HashMap<PackedKvKey, Arc<PackedKvSlot>>>,
+    finished_workers: AtomicUsize,
 }
 
 #[inline(always)]
@@ -285,26 +187,16 @@ unsafe fn pack_values(
 
 impl SharedCache {
     #[inline]
-    unsafe fn fingerprint(
-        k: *const f16,
-        v: *const f16,
-        total_cols: usize,
-        k_stride: usize,
-        v_stride: usize,
-        head_size: usize,
-    ) -> [u16; 8] {
-        let last_row = total_cols.saturating_sub(1);
-        let last_dim = head_size.saturating_sub(1);
-        [
-            (*k).to_bits(),
-            (*k.add(last_dim)).to_bits(),
-            (*k.add(last_row * k_stride)).to_bits(),
-            (*k.add(last_row * k_stride + last_dim)).to_bits(),
-            (*v).to_bits(),
-            (*v.add(last_dim)).to_bits(),
-            (*v.add(last_row * v_stride)).to_bits(),
-            (*v.add(last_row * v_stride + last_dim)).to_bits(),
-        ]
+    pub(crate) fn finish_worker(&self, thread_num: usize) {
+        // The executor's operator barrier prevents the next round from
+        // starting until every worker, including this last one, returns.
+        if self.finished_workers.fetch_add(1, Ordering::AcqRel) + 1 == thread_num {
+            self.slots
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clear();
+            self.finished_workers.store(0, Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -325,7 +217,6 @@ impl SharedCache {
             v_stride,
             total_cols,
             head_size,
-            fingerprint: Self::fingerprint(k, v, total_cols, k_stride, v_stride, head_size),
         };
         let slot = {
             let mut slots = self.slots.lock().unwrap_or_else(|error| error.into_inner());
@@ -388,13 +279,13 @@ pub unsafe fn block_attention(
     head_size: usize,
     scale: f32,
 ) -> bool {
-    let Some(brgemm) = load_brgemm() else {
+    if !available() {
         return false;
-    };
+    }
     let rows = row_end - row_begin;
     let cols = col_end - col_begin;
     let gemm_cols = cols.next_multiple_of(2);
-    if rows == 0 || cols == 0 || head_size % 2 != 0 {
+    if rows == 0 || cols == 0 || head_size % 2 != 0 || col_begin % 2 != 0 {
         return false;
     }
 
@@ -413,18 +304,15 @@ pub unsafe fn block_attention(
             workspace.running_denom.fill(0.0);
         }
         let packed_k_block = packed.k.as_ptr().add(col_begin * 2);
-        brgemm(
-            rows as i64,
-            gemm_cols as i64,
-            head_size as i64,
-            q_stride as i64,
-            packed.total_cols as i64,
-            gemm_cols as i64,
-            false,
+        packed_gemm::<false>(
+            rows,
+            gemm_cols,
+            head_size,
+            q_stride,
+            packed.total_cols,
             q.add(row_begin * q_stride),
             packed_k_block,
             workspace.scores.as_mut_ptr(),
-            true,
         );
 
         let Workspace {
@@ -457,18 +345,15 @@ pub unsafe fn block_attention(
         }
 
         let packed_v_block = packed.v.as_ptr().add(col_begin * head_size);
-        brgemm(
-            rows as i64,
-            head_size as i64,
-            gemm_cols as i64,
-            gemm_cols as i64,
-            head_size as i64,
-            head_size as i64,
-            true,
+        packed_gemm::<true>(
+            rows,
+            head_size,
+            gemm_cols,
+            gemm_cols,
+            head_size,
             probabilities.as_ptr(),
             packed_v_block,
             output_acc.as_mut_ptr(),
-            true,
         );
 
         for row_offset in 0..rows {
@@ -493,13 +378,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_kv_is_shared_within_round_and_refreshed_after_slot_reuse() {
+        let cache = SharedCache::default();
+        let key = [0.0f16; 6];
+        let mut value = [0.0f16; 6];
+        let first = unsafe { cache.get_or_pack(key.as_ptr(), value.as_ptr(), 3, 2, 2, 2) };
+        cache.finish_worker(2);
+        let shared = unsafe { cache.get_or_pack(key.as_ptr(), value.as_ptr(), 3, 2, 2, 2) };
+        assert!(Arc::ptr_eq(&first, &shared));
+        cache.finish_worker(2);
+        value[2] = 1.0;
+        let next = unsafe { cache.get_or_pack(key.as_ptr(), value.as_ptr(), 3, 2, 2, 2) };
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert_eq!(next.v[1], 1.0);
+    }
+
+    #[test]
     fn blocked_attention_matches_reference_with_causal_tail() {
         if !available() {
             return;
         }
-        let rows = 5;
-        let total_cols = 35;
-        let head_size = 128;
+        check_causal_tail(5, 35, 128, 16);
+        check_causal_tail(19, 75, 130, 48);
+    }
+
+    fn check_causal_tail(rows: usize, total_cols: usize, head_size: usize, col_step: usize) {
         let q_stride = 256;
         let kv_stride = 192;
         let sequence_index = total_cols - rows;
@@ -520,10 +423,11 @@ mod tests {
             }
         }
 
-        for col_begin in (0..total_cols).step_by(16) {
+        let cache = SharedCache::default();
+        for col_begin in (0..total_cols).step_by(col_step) {
             unsafe {
                 assert!(block_attention(
-                    &SharedCache::default(),
+                    &cache,
                     q.as_ptr(),
                     k.as_ptr(),
                     v.as_ptr(),
@@ -531,7 +435,7 @@ mod tests {
                     0,
                     rows,
                     col_begin,
-                    (col_begin + 16).min(total_cols),
+                    (col_begin + col_step).min(total_cols),
                     total_cols,
                     sequence_index,
                     q_stride,

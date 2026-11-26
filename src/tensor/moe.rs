@@ -5,12 +5,12 @@ use crate::kernel::common::matmul_params::MatMulParams;
 use crate::mem_mgr::mem_pool::GlobalMemPool;
 use crate::num_traits::NegInfinity;
 use crate::num_traits::{Exp, Sigmoid, Sqrt};
-use crate::operators::expert::expert_routing::{compact_moe_enabled, ExpertRouting};
+use crate::operators::expert::expert_routing::ExpertRouting;
 use crate::operators::expert::{ExpertMatMulDown, ExpertMatMulSilu, ExpertMergeAdd};
 use crate::operators::operator::Operator;
 use crate::operators::routing::{ExpertSoftmaxNorm, ExpertTopkNorm, MatMulSigmoid, TopKSoftmax};
 
-use super::{GlobalOperatorQueue, Tensor};
+use super::{AmxProjections, GlobalOperatorQueue, Tensor};
 
 impl<T> Tensor<T>
 where
@@ -44,9 +44,9 @@ where
             routing,
             output_tensor.data,
             1,
-            self.row_count(),
+            residual.row_count(),
             routing.num_experts,
-            self.shape[1],
+            routing.num_topk,
             self.last_dim(),
             false,
             decode_only_flag,
@@ -66,14 +66,18 @@ where
         scope_name: String,
     ) -> Self {
         // down_weights [num_experts, hidden_size, intermediate_size]
-        // output [batch_size, num_experts_per_token, hidden_size]
         let token_count = routing.num_tokens;
-        let output_shape = vec![token_count, num_experts_per_tok, down_weights.shape[1]];
+        assert_eq!(num_experts_per_tok, routing.num_topk);
+        let output_shape = if routing.compact_rows.is_some() {
+            vec![routing.total_route_capacity(), down_weights.shape[1]]
+        } else {
+            vec![token_count, num_experts_per_tok, down_weights.shape[1]]
+        };
 
         let output_tensor = Self::output_tensor(output_shape, &scope_name);
 
         let operator = Operator::ExpertMatMulDown(unsafe {
-            ExpertMatMulDown::new(
+            ExpertMatMulDown::new_with_amx(
                 self.data,
                 down_weights.data,
                 routing,
@@ -85,6 +89,7 @@ where
                 num_experts_per_tok,
                 params,
                 decode_only_flag,
+                AmxProjections::configured() == AmxProjections::All,
             )
         });
 
@@ -108,12 +113,12 @@ where
     {
         // gate_weights [num_experts, intermediate_size, hidden_size]
         // Fixed layout: [num_experts, batch_size, intermediate_size].
-        // Compact layout: [batch_size * top_k, intermediate_size].
+        // Compact layout: [token_capacity * top_k, intermediate_size].
+        // Each run uses the prefix of rows filled by the current routing pass.
         let token_count = self.row_count();
         let hidden_size = self.last_dim();
-        let compact_moe = compact_moe_enabled();
-        let output_shape = if compact_moe {
-            vec![token_count * routing.num_topk, gate_weights.shape[1]]
+        let output_shape = if routing.compact_rows.is_some() {
+            vec![routing.total_route_capacity(), gate_weights.shape[1]]
         } else {
             vec![gate_weights.shape[0], token_count, gate_weights.shape[1]]
         };
@@ -121,7 +126,7 @@ where
         let output_tensor = Self::output_tensor(output_shape, &scope_name);
 
         let operator = Operator::ExpertMatMulSilu(unsafe {
-            ExpertMatMulSilu::new(
+            ExpertMatMulSilu::new_with_amx(
                 self.data,
                 gate_weights.data,
                 up_weights.data,
@@ -137,6 +142,7 @@ where
                 params.a_row_step_micro,
                 params.b_row_step_micro,
                 decode_only_flag,
+                AmxProjections::configured() == AmxProjections::All,
             )
         });
 
@@ -301,6 +307,9 @@ where
             index_tensor: crate::operators::send_sync_ptr::MutPtr { ptr: index_tensor },
             score_tensor: crate::operators::send_sync_ptr::MutPtr { ptr: score_tensor },
             topk_indices: crate::operators::send_sync_ptr::MutPtr { ptr: topk_indices },
+            compact_rows: Some(crate::operators::send_sync_ptr::MutPtr {
+                ptr: leaked_aligned_ptr(num_tokens * num_topk + num_experts, 0usize),
+            }),
             num_experts,
             num_tokens,
             num_topk,

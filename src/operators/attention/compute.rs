@@ -114,7 +114,7 @@ impl AttentionTrait<f16> for Attention<f16> {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
         unsafe {
             if self.brgemm_backend && row_end - row_begin > 1 {
-                let handled = kernel::x86_64::f16_512::brgemm_attention::block_attention(
+                let handled = kernel::x86_64::f16_amx::brgemm_attention::block_attention(
                     &self.brgemm_shared_cache,
                     q_ptr,
                     k_ptr,

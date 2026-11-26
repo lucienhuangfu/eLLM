@@ -16,6 +16,7 @@ pub enum Phase {
 // ── SlotState ──────────────────────────────────────────────
 
 pub struct SlotState {
+    /// Next unread prompt position during prefill, next write position during decode.
     pub next_sequence_index: usize,
     pub prompt_length: usize,
     pub phase: Phase,

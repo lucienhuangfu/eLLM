@@ -1,7 +1,9 @@
 // === kernel/x86_64/f16_512/moe_down.rs ===
 #![allow(non_snake_case)]
 
-use std::arch::x86_64::{_mm512_fmadd_ph, _mm512_loadu_ph, _mm512_set1_ph, _mm512_storeu_ph};
+use std::arch::x86_64::{
+    _mm512_fmadd_ph, _mm512_loadu_ph, _mm512_set1_ph, _mm512_setzero_ph, _mm512_storeu_ph,
+};
 use std::f16;
 
 /// out[i] += factor * acc[i], i in [0, len)
@@ -34,6 +36,19 @@ pub unsafe fn moe_down_scale_add(out_ptr: *mut f16, acc_ptr: *const f16, factor:
         i += 1;
     }
 }
+/// Apply a route score in place with the same FP16 FMA rounding as scale-add from zero.
+#[target_feature(enable = "avx512fp16")]
+pub(crate) unsafe fn moe_down_scale_panel(output: *mut f16, factor: f16, cols: usize) {
+    debug_assert!(cols.is_multiple_of(32));
+    let factor = _mm512_set1_ph(factor);
+    let zero = _mm512_setzero_ph();
+    for col in (0..cols).step_by(32) {
+        let dst = output.add(col);
+        let value = _mm512_loadu_ph(dst);
+        _mm512_storeu_ph(dst, _mm512_fmadd_ph(factor, value, zero));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -397,7 +397,7 @@ fn test_matmul_local_topk_f16() {
         _ => unreachable!(),
     };
     let run_thread_num = avail_threads().min(buffer_thread_num).max(1);
-    run_operator_all_threads(&op, m, 0, run_thread_num);
+    run_operator_all_threads(&op, 0, m, run_thread_num);
 
     let out_len = m * buffer_thread_num * topk;
     let indices = unsafe { std::slice::from_raw_parts(indice_ptr, out_len) };
@@ -512,7 +512,7 @@ fn test_matmul_local_topk_f16_no_ties_stable() {
         _ => unreachable!(),
     };
     let run_thread_num = avail_threads().min(buffer_thread_num).max(1);
-    run_operator_all_threads(&op, m, 0, run_thread_num);
+    run_operator_all_threads(&op, 0, m, run_thread_num);
 
     let out_len = m * buffer_thread_num * topk;
     let indices = unsafe { std::slice::from_raw_parts(indice_ptr, out_len) };

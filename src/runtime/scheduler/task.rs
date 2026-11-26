@@ -2,6 +2,7 @@
 pub struct SequenceSlice {
     pub token_start_index: usize,
     pub batch_index: usize,
+    /// Position of the first input token in this slice, used for token lookup and KV.
     pub next_sequence_index: usize,
     pub length: usize,
     pub last_token_flag: bool,

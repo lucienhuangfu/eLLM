@@ -2,14 +2,6 @@ use std::sync::atomic::AtomicUsize;
 
 use crate::operators::send_sync_ptr::MutPtr;
 
-/// Experimental compact MoE activation layout. The allocation remains static;
-/// only routed rows are packed contiguously at runtime.
-pub fn compact_moe_enabled() -> bool {
-    std::env::var("ELLM_COMPACT_MOE")
-        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
-        .unwrap_or(false)
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ExpertTaskMeta {
     /// Expert id for this contiguous task range.
@@ -54,6 +46,8 @@ pub struct ExpertRouting<T> {
     pub index_tensor: MutPtr<usize>,
     pub score_tensor: MutPtr<T>,
     pub topk_indices: MutPtr<usize>,
+    /// Maps token-major top-k slots to expert-major activation rows.
+    pub(crate) compact_rows: Option<MutPtr<usize>>,
     pub num_experts: usize,
     pub num_tokens: usize,
     pub num_topk: usize,
@@ -69,6 +63,31 @@ impl<T> ExpertRouting<T> {
     #[inline(always)]
     pub fn topk_offset(&self, token_id: usize, slot: usize) -> usize {
         token_id * self.num_topk + slot
+    }
+
+    pub(crate) unsafe fn record_compact_position(&self, slot: usize, position: usize) {
+        if let Some(rows) = self.compact_rows {
+            *rows.ptr.add(slot) = position;
+        }
+    }
+
+    /// Convert expert-local positions to activation rows using the expert count prefix sum.
+    pub(crate) unsafe fn finalize_compact_rows(&self, active_tokens: usize) {
+        let Some(rows) = self.compact_rows else {
+            return;
+        };
+        let offsets = rows.ptr.add(self.total_route_capacity());
+        let mut prefix = 0;
+        for expert in 0..self.num_experts {
+            *offsets.add(expert) = prefix;
+            prefix += (&*self.expert_counts.ptr.add(expert))
+                .load(std::sync::atomic::Ordering::Acquire);
+        }
+        debug_assert_eq!(prefix, active_tokens * self.num_topk);
+        for slot in 0..active_tokens * self.num_topk {
+            let expert = *self.topk_indices.ptr.add(slot);
+            *rows.ptr.add(slot) += *offsets.add(expert);
+        }
     }
 
     #[inline(always)]
@@ -130,6 +149,7 @@ pub unsafe fn routing_from_dense<T: Copy + Default>(
         index_tensor: MutPtr { ptr: index_tensor },
         score_tensor: MutPtr { ptr: score_tensor },
         topk_indices: MutPtr { ptr: topk_indices },
+        compact_rows: None,
         num_experts,
         num_tokens,
         num_topk,
@@ -172,6 +192,7 @@ pub unsafe fn empty_routing<T: Copy + Default>(
         index_tensor: MutPtr { ptr: index_tensor },
         score_tensor: MutPtr { ptr: score_tensor },
         topk_indices: MutPtr { ptr: topk_indices },
+        compact_rows: None,
         num_experts,
         num_tokens,
         num_topk,

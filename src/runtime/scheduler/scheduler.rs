@@ -144,7 +144,9 @@ impl Scheduler {
 
                         task.slices.push(SequenceSlice {
                             batch_index,
-                            next_sequence_index: slot.next_sequence_index,
+                            // The slot cursor is the next write position. Decode
+                            // consumes the token written in the previous round.
+                            next_sequence_index: slot.next_sequence_index.saturating_sub(1),
                             token_start_index: prefill_total + decode_token_acc,
                             length: 1,
                             last_token_flag: true,
@@ -404,7 +406,7 @@ mod tests {
 
         slot_list.with_mut(|slot_list| {
             for i in 0..3 {
-                slot_list.push(decode_state(i * 10));
+                slot_list.push(decode_state(i * 10 + 1));
             }
         });
 

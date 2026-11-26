@@ -270,13 +270,13 @@ impl SafeTensorsLoader {
         let file = fs::File::open(model_file)?;
         let mmap = unsafe { MmapOptions::new().map(&file)? };
         let safetensors = SafeTensors::deserialize(&mmap)?;
-        let mut weights = HashMap::with_capacity(safetensors.tensors().len());
-        for (name, tensor_view) in safetensors.tensors() {
+        // Read mapped pages in file order so cold shards benefit from readahead.
+        let mut tensors = safetensors.tensors();
+        tensors.sort_unstable_by_key(|(_, tensor)| tensor.data().as_ptr() as usize);
+        let mut weights = HashMap::with_capacity(tensors.len());
+        for (name, tensor_view) in tensors {
             let data = tensor_view.data();
-            weights.insert(
-                name.to_string(),
-                from_tensor_view_aligned_f16(&tensor_view)?,
-            );
+            weights.insert(name, from_tensor_view_aligned_f16(&tensor_view)?);
             release_consumed_mapping(data);
         }
         Ok(weights)

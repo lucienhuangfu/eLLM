@@ -130,10 +130,6 @@ where
                 self.scope_name.clone(),
             );
 
-            if decode_only_flag {
-                hidden_states.lift_vector();
-            }
-
             // q [chunk_size, head_num, group_num, head_dim] <- [chunk_size, hidden_size]
             let view_query_states = query_states.view(vec![
                 query_states.shape[0],
@@ -187,6 +183,10 @@ where
                 .last()
                 .expect("residual tensor must have at least one dimension");
             let view_residual_tensor = residual.view(vec![output_rows, residual_hidden_size]);
+            if decode_only_flag {
+                // The projection adds the pre-attention residual for the same lifted token.
+                view_residual_tensor.lift_vector();
+            }
 
             // [sequence_length, batch_size, hidden_size]
             // matmul + add

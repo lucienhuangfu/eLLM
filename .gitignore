@@ -7,9 +7,8 @@ Cargo.lock
 models/
 scripts/*
 !scripts/chat.py
-third_party/transformers/
-third_party/sglang
-
+third_party/*
+docs/reports/*
 # Local experiment outputs
 experiment/
 alignment/**/dump/

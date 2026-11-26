@@ -14,7 +14,7 @@ without an export block. Set only the values needed for an experiment.
 | `ELLM_THREAD_NUM` | all CPUs visible to the process | Inference worker count |
 | `ELLM_LOAD_THREADS` | `16` | Parallel safetensors-loading workers |
 | `ELLM_ATTENTION_BACKEND` | `brgemm` | `brgemm` or `native`; BRGEMM falls back when unavailable |
-| `ELLM_LIBTORCH_CPU_PATH` | auto-detected | Exact path to `libtorch_cpu.so` |
+| `ELLM_AMX_PROJECTIONS` | `1` | On AMX-FP16 CPUs, `1` enables shared VNNI2 for MatMul, QKV, and MatMulAdd including O projection. `all` also enables compact MoE expert gate/up and down. `0` uses legacy projection paths. Enabled projections run AMX on eligible prefill rows and AVX-512 FP16 on decode. |
 
 Values parsed as positive sizes fall back to their default when missing,
 invalid, or zero. A 50,100-token capacity reserves substantially more memory

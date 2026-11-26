@@ -43,7 +43,7 @@ pub struct Attention<T> {
     pub(super) decode_gqa8: bool,
     pub(super) brgemm_backend: bool,
     pub(super) brgemm_shared_cache:
-        Arc<crate::kernel::x86_64::f16_512::brgemm_attention::SharedCache>,
+        Arc<crate::kernel::x86_64::f16_amx::brgemm_attention::SharedCache>,
     pub(super) thread_num: usize,
     pub(super) rotate_head_assignment: bool,
     scratch: AttentionScratch<T>,
@@ -122,13 +122,14 @@ where
             // Keep it available as an explicit machine-specific tuning knob.
             .unwrap_or(false);
         let brgemm_backend = requested_brgemm
+            && head_size % 2 == 0
             && std::mem::size_of::<T>() == std::mem::size_of::<f16>()
             && cfg!(all(target_arch = "x86_64", target_feature = "avx512fp16"))
-            && crate::kernel::x86_64::f16_512::brgemm_attention::available();
+            && crate::kernel::x86_64::f16_amx::brgemm_attention::available();
         if requested_brgemm && !brgemm_backend {
             BRGEMM_FALLBACK_WARNING.call_once(|| {
                 eprintln!(
-                    "ELLM_ATTENTION_BACKEND=brgemm requires f16, AMX-FP16, and libtorch_cpu; using native attention"
+                    "ELLM_ATTENTION_BACKEND=brgemm requires f16 and AVX-512 FP16; using native attention"
                 );
             });
         }
@@ -155,6 +156,8 @@ where
                 .and_then(|value| value.parse::<usize>().ok())
                 .filter(|value| *value > 0)
                 .unwrap_or(col_step);
+            // The packed V matrix groups two consecutive sequence rows.
+            col_step = (col_step & !1).max(2);
         }
 
         Self {
@@ -186,11 +189,17 @@ where
             decode_gqa8,
             brgemm_backend,
             brgemm_shared_cache: Arc::new(
-                crate::kernel::x86_64::f16_512::brgemm_attention::SharedCache::default(),
+                crate::kernel::x86_64::f16_amx::brgemm_attention::SharedCache::default(),
             ),
             thread_num,
             rotate_head_assignment,
-            scratch: AttentionScratch::new(thread_num, row_step, col_step),
+            // A single row uses the native 32-column path even when the
+            // configured multi-row BRGEMM tile is smaller.
+            scratch: AttentionScratch::new(
+                thread_num,
+                row_step,
+                if brgemm_backend { col_step.max(32) } else { col_step },
+            ),
         }
     }
 
@@ -1028,6 +1037,9 @@ where
                 }
             }
         }
+        if self.brgemm_backend && thread_id < thread_num {
+            self.brgemm_shared_cache.finish_worker(thread_num);
+        }
     }
 }
 
@@ -1102,6 +1114,94 @@ mod tests {
         assert_eq!(actual.len(), expected.len());
         for (actual_value, expected_value) in actual.iter().zip(expected.iter()) {
             assert!((actual_value - expected_value).abs() < 1e-5);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
+    #[test]
+    fn native_hybrid_prefill_and_gqa8_decode_match_causal_reference() {
+        check_prefill_and_decode(false);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
+    #[test]
+    fn brgemm_head_row_split_and_rotation_match_causal_reference() {
+        assert!(crate::kernel::x86_64::f16_amx::brgemm_attention::available());
+        check_prefill_and_decode(true);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
+    fn check_prefill_and_decode(brgemm: bool) {
+        const HEAD: usize = 128;
+        const Q_HEADS: usize = 16;
+        const KV_HEADS: usize = 2;
+        const THREADS: usize = 4;
+        const CONTEXT: usize = 37;
+        let sample = |index: usize, modulus: usize| {
+            ((index % modulus) as f32 * 0.01 - 0.17) as f16
+        };
+        let k: Vec<_> = (0..CONTEXT * KV_HEADS * HEAD).map(|i| sample(i * 3, 31)).collect();
+        let v: Vec<_> = (0..k.len()).map(|i| sample(i * 5, 37)).collect();
+        let scale = (HEAD as f32).sqrt().recip() as f16;
+        for (start, len, hybrid, gqa8) in [(12, 25, true, false), (36, 1, false, true)] {
+            let q: Vec<_> = (0..len * Q_HEADS * HEAD).map(|i| sample(i * 7, 29)).collect();
+            let mut output = vec![f16::NAN; q.len()];
+            let mut attention = Attention::new(
+                q.as_ptr(), k.as_ptr(), v.as_ptr(), output.as_mut_ptr(),
+                CONTEXT, 1, Q_HEADS, KV_HEADS, KV_HEADS * HEAD, HEAD, KV_HEADS * HEAD,
+                KV_HEADS * HEAD, HEAD, KV_HEADS * HEAD, Q_HEADS * HEAD,
+                4, 8, HEAD, scale, false, THREADS,
+            );
+            if brgemm {
+                assert!(attention.brgemm_backend, "request BRGEMM through ELLM_ATTENTION_BACKEND");
+            }
+            attention.brgemm_backend = brgemm;
+            attention.force_head_split = gqa8;
+            attention.head_row_split = brgemm;
+            attention.rotate_head_assignment = brgemm;
+            attention.row_step = 4;
+            // Keep explicitly requested BRGEMM column sizes up to this test's
+            // tile size so an odd setting exercises constructor alignment.
+            attention.col_step = if brgemm { attention.col_step.min(8) } else { 8 };
+            attention.hybrid_split = hybrid;
+            attention.decode_gqa8 = gqa8;
+            attention.causal_col_prune = true;
+            let slice = SequenceSlice {
+                batch_index: 0, token_start_index: 0, next_sequence_index: start,
+                length: len, last_token_flag: true, lift_index: 0,
+            };
+            let operator = crate::operators::Operator::Attention(attention);
+            std::thread::scope(|scope| {
+                for worker in 0..THREADS {
+                    let operator = &operator;
+                    let slices = std::slice::from_ref(&slice);
+                    scope.spawn(move || {
+                        let (prefill, decode) = if gqa8 { (0, len) } else { (len, 0) };
+                        operator.run(prefill, decode, 1, len, THREADS, worker, slices, &mut Vec::new());
+                    });
+                }
+            });
+            for head in 0..Q_HEADS {
+                let kv_head = head / (Q_HEADS / KV_HEADS);
+                let gather = |values: &[f16]| -> Vec<f32> {
+                    values.chunks_exact(KV_HEADS * HEAD)
+                        .flat_map(|row| row[kv_head * HEAD..][..HEAD].iter().map(|&x| x as f32))
+                        .collect()
+                };
+                let keys = gather(&k);
+                let values = gather(&v);
+                for row in 0..len {
+                    let offset = (row * Q_HEADS + head) * HEAD;
+                    let query: Vec<_> = q[offset..][..HEAD].iter().map(|&x| x as f32).collect();
+                    let reference = naive_attention_row(
+                        &query, &keys, &values, HEAD, start + row + 1, scale as f32,
+                    );
+                    for (actual, expected) in output[offset..][..HEAD].iter().zip(reference) {
+                        assert!((*actual as f32 - expected).abs() < 1e-3,
+                            "gqa8={gqa8} row={row} head={head} actual={actual} expected={expected}");
+                    }
+                }
+            }
         }
     }
 

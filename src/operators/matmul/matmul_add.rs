@@ -5,9 +5,11 @@
 use std::f16;
 use std::marker::PhantomData;
 use std::ops::{Add, Mul};
+use std::sync::Arc;
 
 use crate::kernel;
 use crate::kernel::common::matmul_params::MatMulParams;
+use crate::kernel::x86_64::f16_amx::prefill_projection::{PrefillProjection, MIN_ROWS};
 use crate::operators::assign::assign;
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 use crate::operators::traits::MatMulAddTrait;
@@ -48,6 +50,15 @@ pub struct MatMulAdd<T> {
     // 权重 panel 在 new() 中提前 pack，run() 中只复用已准备好的内存。
     packed_b: Box<[T]>, // [reduction_panels][output_panels][reduction_block * micro_cols]
     packed_panel_stride: usize, // reduction_block_cols * micro_tile_cols
+    amx_prefill: Option<Arc<PrefillProjection>>,
+    mixed_batch: MixedBatch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MixedBatch {
+    Avx,
+    Split,
+    Amx,
 }
 
 impl<T> MatMulAdd<T>
@@ -67,20 +78,30 @@ where
         k_max: usize,
         decode_only_flag: bool,
     ) -> Self {
+        Self::new_with_projection(
+            ptr1, ptr2_b_nt_nxk, ptr3_residual, output_ptr, params,
+            m_max, n_max, k_max, decode_only_flag, None,
+        )
+    }
+
+    pub(crate) unsafe fn new_with_projection(
+        ptr1: *const T,
+        ptr2_b_nt_nxk: *const T,
+        ptr3_residual: *const T,
+        output_ptr: *mut T,
+        params: MatMulParams,
+        m_max: usize,
+        n_max: usize,
+        k_max: usize,
+        decode_only_flag: bool,
+        projection_mode: Option<&str>,
+    ) -> Self {
         let reduction_block_cols = params.column_step_macro.max(1);
         let micro_tile_cols = params.b_row_step_micro.max(1);
         let micro_tile_rows = params.a_row_step_micro.max(1);
         let m_max = m_max.div_ceil(micro_tile_rows) * micro_tile_rows;
         let packed_panel_stride = reduction_block_cols * micro_tile_cols;
-        let packed_b = Self::pack_b_panels(
-            ptr2_b_nt_nxk,
-            n_max,
-            k_max,
-            reduction_block_cols,
-            micro_tile_cols,
-        );
-
-        Self {
+        let mut operator = Self {
             ptr1: ConstPtr { ptr: ptr1 },
             ptr2: ConstPtr { ptr: ptr2_b_nt_nxk },
             ptr3: ConstPtr { ptr: ptr3_residual },
@@ -91,9 +112,39 @@ where
             n_max,
             k_max,
             decode_only_flag,
-            packed_b,
+            packed_b: Box::default(),
             packed_panel_stride,
+            amx_prefill: None,
+            mixed_batch: match projection_mode {
+                Some("shared-mixed") => MixedBatch::Split,
+                Some("shared-fused") => MixedBatch::Amx,
+                _ => MixedBatch::Avx,
+            },
+        };
+
+        let shared = (matches!(projection_mode, Some("shared" | "shared-fused"))
+            || (operator.mixed_batch == MixedBatch::Split && !decode_only_flag && m_max >= MIN_ROWS))
+            && std::is_x86_feature_detected!("avx512fp16");
+        if shared {
+            operator.amx_prefill = operator.prepare_amx(operator.mixed_batch == MixedBatch::Split).map(Arc::new);
         }
+        if operator.amx_prefill.is_none() {
+            operator.packed_b = Self::pack_b_panels(
+                ptr2_b_nt_nxk, n_max, k_max, reduction_block_cols, micro_tile_cols,
+            );
+            if projection_mode == Some("1") {
+                operator = operator.with_amx_prefill();
+            }
+        }
+        operator
+    }
+
+    /// Opt in before the caller releases the original weights.
+    pub(crate) unsafe fn with_amx_prefill(mut self) -> Self {
+        if !self.decode_only_flag && self.m_max >= MIN_ROWS {
+            self.amx_prefill = self.prepare_amx(false).map(Arc::new);
+        }
+        self
     }
 
     #[inline(always)]
@@ -179,6 +230,34 @@ where
             } else {
                 _total_size
             };
+            if let Some(projection) = &self.amx_prefill {
+                if self.mixed_batch == MixedBatch::Split && !self.decode_only_flag
+                    && prefill_size.checked_add(decode_size) == Some(active_input_rows)
+                {
+                    self.run_mixed(projection, active_input_rows, prefill_size, thread_num, thread_id);
+                    return;
+                }
+                if !self.decode_only_flag
+                    && prefill_size > 0
+                    && active_input_rows >= MIN_ROWS
+                    && (decode_size == 0
+                        || (self.mixed_batch == MixedBatch::Amx
+                            && prefill_size.checked_add(decode_size) == Some(active_input_rows)
+                            && PrefillProjection::amx_ready()))
+                {
+                    self.run_amx(projection, active_input_rows, thread_num, thread_id);
+                    return;
+                }
+                if self.mixed_batch == MixedBatch::Amx {
+                    // Reuse each deinterleaved weight pair across up to three fallback rows.
+                    self.run_mixed(projection, active_input_rows, 0, thread_num, thread_id);
+                    return;
+                }
+                if self.packed_b.is_empty() {
+                    self.run_shared_avx(projection, active_input_rows, thread_num, thread_id);
+                    return;
+                }
+            }
             let output_cols = self.n_max;
             let reduction_cols = self.k_max;
 
@@ -302,6 +381,59 @@ where
                 }
             }
         }
+    }
+}
+
+trait AmxPrefill {
+    unsafe fn run_mixed(&self, projection: &PrefillProjection, rows: usize, prefill_rows: usize, threads: usize, worker: usize);
+    unsafe fn run_shared_avx(&self, projection: &PrefillProjection, rows: usize, threads: usize, worker: usize);
+    unsafe fn prepare_amx(&self, mixed: bool) -> Option<PrefillProjection>;
+    unsafe fn run_amx(&self, projection: &PrefillProjection, rows: usize, threads: usize, worker: usize);
+}
+
+impl<T> AmxPrefill for MatMulAdd<T> {
+    default unsafe fn run_mixed(&self, _: &PrefillProjection, _: usize, _: usize, _: usize, _: usize) {
+        unreachable!("only FP16 prepares VNNI2 weights")
+    }
+
+    default unsafe fn run_shared_avx(&self, _: &PrefillProjection, _: usize, _: usize, _: usize) {
+        unreachable!("only FP16 prepares VNNI2 weights")
+    }
+
+    default unsafe fn prepare_amx(&self, mixed: bool) -> Option<PrefillProjection> {
+        None
+    }
+
+    default unsafe fn run_amx(&self, _: &PrefillProjection, _: usize, _: usize, _: usize) {
+        unreachable!("only FP16 prepares AMX weights")
+    }
+}
+
+impl AmxPrefill for MatMulAdd<f16> {
+    unsafe fn run_mixed(&self, projection: &PrefillProjection, rows: usize, prefill_rows: usize, threads: usize, worker: usize) {
+        projection.run_mixed(
+            self.ptr1.ptr, Some(self.ptr3.ptr), self.output_ptr.ptr, rows, prefill_rows, threads, worker,
+        );
+    }
+
+    unsafe fn run_shared_avx(&self, projection: &PrefillProjection, rows: usize, threads: usize, worker: usize) {
+        projection.run_avx(self.ptr1.ptr, self.ptr3.ptr, self.output_ptr.ptr, rows, threads, worker);
+    }
+
+    unsafe fn prepare_amx(&self, mixed: bool) -> Option<PrefillProjection> {
+        if self.n_max == 0 || self.k_max == 0 {
+            return None;
+        }
+        let weights = std::slice::from_raw_parts(self.ptr2.ptr, self.n_max * self.k_max);
+        if mixed {
+            PrefillProjection::pack(weights, self.n_max, self.k_max)
+        } else {
+            PrefillProjection::new(weights, self.n_max, self.k_max)
+        }
+    }
+
+    unsafe fn run_amx(&self, projection: &PrefillProjection, rows: usize, threads: usize, worker: usize) {
+        projection.run(self.ptr1.ptr, self.ptr3.ptr, self.output_ptr.ptr, rows, threads, worker);
     }
 }
 

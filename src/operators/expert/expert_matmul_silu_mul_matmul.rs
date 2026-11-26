@@ -5,16 +5,16 @@ use std::f16;
 use std::marker::PhantomData;
 use std::ops::{Add, Mul};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use crate::kernel::common::matmul_params::MatMulParams;
+use crate::kernel::x86_64::f16_amx::prefill_projection::{PrefillProjection, MIN_ROWS, PANEL};
 
-use crate::operators::expert::expert_routing::{ExpertRouting, ExpertTaskMeta};
+use crate::operators::expert::expert_routing::{task_assign, ExpertRouting, ExpertTaskMeta};
 use crate::operators::send_sync_ptr::{ConstPtr, MutPtr};
 use crate::operators::traits::ExpertsSiluTrait;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
-use std::arch::x86_64::{
-    _mm512_fmadd_ph, _mm512_loadu_ph, _mm512_mul_ph, _mm512_set1_ph, _mm512_storeu_ph,
-};
+use std::arch::x86_64::{_mm512_fmadd_ph, _mm512_loadu_ph, _mm512_set1_ph, _mm512_storeu_ph};
 
 // Variable naming used in this operator:
 // - token_block_rows / token_block_start: routed-token macro block inside one expert.
@@ -64,7 +64,8 @@ pub struct ExpertMatMulSilu<T> {
     // Gate/up weights are packed in new(), so run() only reads prebuilt panels.
     // gate/up 权重在 new() 中提前 pack，run() 中只读取已准备好的 panel。
     pub packed_gate: Box<[T]>, // [E][reduction_panels][output_panels][reduction_block * micro_cols]
-    pub packed_up: Box<[T]>,   // [E][reduction_panels][output_panels][reduction_block * micro_cols]
+    shared_weights: Option<Arc<SharedGateUpWeights>>,
+    pub packed_up: Box<[T]>, // [E][reduction_panels][output_panels][reduction_block * micro_cols]
 
     // === pools split by thread ===
     // === 按线程切分的缓存池 ===
@@ -112,6 +113,47 @@ where
     where
         T: Send + 'static,
     {
+        Self::new_with_amx(
+            input_ptr,
+            gate_nt_ptr,
+            up_nt_ptr,
+            routing,
+            output_ptr,
+            batch,
+            inter,
+            hidden,
+            num_experts,
+            a_row_step_macro,
+            b_row_step_macro,
+            column_step_macro,
+            a_row_step_micro,
+            b_row_step_micro,
+            decode_only_flag,
+            false,
+        )
+    }
+
+    pub(crate) unsafe fn new_with_amx(
+        input_ptr: *const T,   // Input hidden states: [B,H]. 输入 hidden states。
+        gate_nt_ptr: *const T, // W_gate_nt[E,I,H], row-major per expert. gate 权重 NT。
+        up_nt_ptr: *const T,   // W_up_nt[E,I,H], row-major per expert. up 权重 NT。
+        routing: ExpertRouting<T>,
+        output_ptr: *mut T, // Nonlinear output: [E,B,I]. 非线性输出。
+        batch: usize,
+        inter: usize,
+        hidden: usize,
+        num_experts: usize,
+        a_row_step_macro: usize,  // token block rows. token 宏块行数。
+        b_row_step_macro: usize,  // output block cols. 输出宏块列数。
+        column_step_macro: usize, // reduction block cols. 规约宏块列数。
+        a_row_step_micro: usize,  // micro tile rows. 微内核行数。
+        b_row_step_micro: usize,  // micro tile cols. 微内核列数。
+        decode_only_flag: bool,
+        amx: bool,
+    ) -> Self
+    where
+        T: Send + 'static,
+    {
         let token_block_rows = a_row_step_macro.max(1);
         let reduction_block_cols = column_step_macro.max(1);
         let micro_tile_rows = a_row_step_micro.max(1);
@@ -133,21 +175,37 @@ where
         struct SendBox<T>(T);
         unsafe impl<T> Send for SendBox<T> {}
 
-        let g_addr = gate_nt_ptr;
-        let u_addr = up_nt_ptr;
-        let n_exp = num_experts;
-        let n_inter = inter;
-        let n_hidden = hidden;
-        let kc = reduction_block_cols;
-        let nr = micro_tile_cols;
+        let shared_weights = if amx
+            && routing.compact_rows.is_some()
+            && !decode_only_flag
+            && batch >= MIN_ROWS
+            && a_row_step_micro == 3
+            && b_row_step_micro == 32
+        {
+            Self::pack_shared(gate_nt_ptr, up_nt_ptr, num_experts, inter, hidden).map(Arc::new)
+        } else {
+            None
+        };
+        let (packed_gate, packed_up) = if shared_weights.is_some() {
+            (Box::default(), Box::default())
+        } else {
+            let g_addr = gate_nt_ptr;
+            let u_addr = up_nt_ptr;
+            let n_exp = num_experts;
+            let n_inter = inter;
+            let n_hidden = hidden;
+            let kc = reduction_block_cols;
+            let nr = micro_tile_cols;
 
-        let task_g = SendFn(Box::new(move || {
-            Self::pack_expert_b_panels(g_addr, n_exp, n_inter, n_hidden, kc, nr)
-        }));
-        let gh = std::thread::spawn(move || SendBox(task_g.call()));
-        // Pack up on the current thread while gate runs in parallel.
-        let packed_up = Self::pack_expert_b_panels(u_addr, n_exp, n_inter, n_hidden, kc, nr);
-        let packed_gate = gh.join().unwrap().0;
+            let task_g = SendFn(Box::new(move || {
+                Self::pack_expert_b_panels(g_addr, n_exp, n_inter, n_hidden, kc, nr)
+            }));
+            let gh = std::thread::spawn(move || SendBox(task_g.call()));
+            // Pack up on the current thread while gate runs in parallel.
+            let packed_up = Self::pack_expert_b_panels(u_addr, n_exp, n_inter, n_hidden, kc, nr);
+            let packed_gate = gh.join().unwrap().0;
+            (packed_gate, packed_up)
+        };
 
         // Detect thread count once and allocate all per-thread scratch in new().
         // 线程数只在 new() 中探测一次，并在这里分配所有每线程 scratch。
@@ -186,7 +244,7 @@ where
             hidden,
             num_experts,
             decode_only_flag,
-            compact_output: crate::operators::expert::expert_routing::compact_moe_enabled(),
+            compact_output: routing.compact_rows.is_some(),
 
             packed_panel_stride,
             acc_stride,
@@ -194,6 +252,7 @@ where
 
             packed_gate,
             packed_up,
+            shared_weights,
             gate_acc_pool,
             up_acc_pool,
             a_tile_pool,
@@ -343,7 +402,11 @@ where
                 if routed_token_count == 0 {
                     continue;
                 }
-                let routed_token_count = routed_token_count.min(batch_size);
+                let routed_token_count = if self.compact_output {
+                    routed_token_count
+                } else {
+                    routed_token_count.min(batch_size)
+                };
 
                 let token_tile_count = routed_token_count.div_ceil(token_block_rows);
                 let task_count = token_tile_count * output_column_tile_count;
@@ -375,12 +438,25 @@ where
         thread_num: usize,
         thread_id: usize,
     ) {
+        if thread_num == 0 || thread_id >= thread_num {
+            return;
+        }
         unsafe {
             let active_token_count = if self.decode_only_flag {
                 lift_size
             } else {
                 _total_size
             };
+            if let Some(weights) = &self.shared_weights {
+                self.run_shared(
+                    weights,
+                    prefill_size,
+                    active_token_count,
+                    thread_num,
+                    thread_id,
+                );
+                return;
+            }
             let output_cols = self.inter;
             let reduction_cols = self.hidden;
 
@@ -407,9 +483,6 @@ where
                 output_column_tile_count,
             );
 
-            if thread_num == 0 || thread_id >= thread_num {
-                return;
-            }
             let mut task_meta_index = 0usize;
             for task_id in (thread_id..total_tasks).step_by(thread_num) {
                 while task_meta_index < expert_tasks.len()
@@ -551,11 +624,17 @@ where
                             let gate_row = gate_acc.add(row_in_tile * micro_tile_cols);
                             let up_row = up_acc.add(row_in_tile * micro_tile_cols);
 
-                            self.compute2(
-                                gate_row as *const T,
-                                up_row as *const T,
-                                output_row as *mut T,
-                            );
+                            if output_cols_this == micro_tile_cols {
+                                self.compute2(gate_row, up_row, output_row);
+                            } else {
+                                // The finalizer writes a full tile. Keep its tail in scratch.
+                                self.compute2(gate_row, up_row, gate_row);
+                                std::ptr::copy_nonoverlapping(
+                                    gate_row,
+                                    output_row,
+                                    output_cols_this,
+                                );
+                            }
                         }
 
                         token_offset_in_block += valid_rows;
@@ -565,6 +644,184 @@ where
                 }
             }
         }
+    }
+}
+
+struct SharedGateUpWeights {
+    gate: Vec<PrefillProjection>,
+    up: Vec<PrefillProjection>,
+}
+
+trait SharedExpertGateUp<T> {
+    unsafe fn pack_shared(
+        gate: *const T,
+        up: *const T,
+        experts: usize,
+        cols: usize,
+        depth: usize,
+    ) -> Option<SharedGateUpWeights>;
+
+    unsafe fn run_shared(
+        &self,
+        weights: &SharedGateUpWeights,
+        prefill_rows: usize,
+        rows: usize,
+        threads: usize,
+        worker: usize,
+    );
+}
+
+impl<T> SharedExpertGateUp<T> for ExpertMatMulSilu<T> {
+    default unsafe fn pack_shared(
+        _: *const T,
+        _: *const T,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) -> Option<SharedGateUpWeights> {
+        None
+    }
+
+    default unsafe fn run_shared(
+        &self,
+        _: &SharedGateUpWeights,
+        _: usize,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) {
+        unreachable!("only FP16 prepares VNNI2 expert weights")
+    }
+}
+
+impl SharedExpertGateUp<f16> for ExpertMatMulSilu<f16> {
+    unsafe fn pack_shared(
+        gate: *const f16,
+        up: *const f16,
+        experts: usize,
+        cols: usize,
+        depth: usize,
+    ) -> Option<SharedGateUpWeights> {
+        if experts == 0
+            || cols == 0
+            || depth == 0
+            || !cols.is_multiple_of(PANEL)
+            || !std::is_x86_feature_detected!("avx512fp16")
+            || !std::is_x86_feature_detected!("amx-fp16")
+        {
+            return None;
+        }
+        let pack = |weight| {
+            std::slice::from_raw_parts(weight, experts * cols * depth)
+                .chunks_exact(PANEL * depth)
+                .map(|panel| PrefillProjection::pack(panel, PANEL, depth))
+                .collect::<Option<Vec<_>>>()
+        };
+        Some(SharedGateUpWeights {
+            gate: pack(gate)?,
+            up: pack(up)?,
+        })
+    }
+
+    unsafe fn run_shared(
+        &self,
+        weights: &SharedGateUpWeights,
+        prefill_rows: usize,
+        rows: usize,
+        threads: usize,
+        worker: usize,
+    ) {
+        const ROW_BLOCK: usize = 32;
+        thread_local! {
+            static INPUT: std::cell::RefCell<Vec<f16>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let panels = self.inter / PANEL;
+        let (tasks, total) = self.build_task_space(worker, rows, ROW_BLOCK, panels);
+        let amx_ready = prefill_rows >= MIN_ROWS && PrefillProjection::amx_ready();
+        let mut gate_output = [0.0f16; ROW_BLOCK * PANEL];
+        let mut up_output = [0.0f16; ROW_BLOCK * PANEL];
+
+        INPUT.with(|input| {
+            let mut input = input.borrow_mut();
+            for task in (worker..total).step_by(threads) {
+                let (meta, row_tile, panel) = task_assign(tasks, panels, task).unwrap();
+                let offset = row_tile * ROW_BLOCK;
+                let count = (meta.sequence_length - offset).min(ROW_BLOCK);
+                let queue = std::slice::from_raw_parts(
+                    self.routing
+                        .index_tensor
+                        .ptr
+                        .add(self.routing.expert_offset(meta.expert_id, offset)),
+                    count,
+                );
+                let weight = meta.expert_id * panels + panel;
+                let gate = &weights.gate[weight];
+                let up = &weights.up[weight];
+                let output = self
+                    .output_ptr
+                    .ptr
+                    .add((meta.token_begin + offset) * self.inter + panel * PANEL);
+
+                let mut begin = 0;
+                while begin < count {
+                    let prefill = amx_ready && queue[begin] < prefill_rows;
+                    let limit = if amx_ready {
+                        begin
+                            + queue[begin..]
+                                .iter()
+                                .take_while(|&&token| (token < prefill_rows) == prefill)
+                                .count()
+                    } else {
+                        count
+                    };
+                    let tokens = &queue[begin..limit];
+                    let rows = tokens.len();
+                    let use_amx = prefill && rows >= MIN_ROWS;
+                    let output = output.add(begin * self.inter);
+                    if !use_amx && cfg!(target_feature = "avx512fp16") {
+                        gate.run_gate_up_avx(up, self.input_ptr.ptr, tokens, output, self.inter);
+                    } else {
+                        input.resize(rows * self.hidden, 0.0);
+                        for (row, &token) in tokens.iter().enumerate() {
+                            input
+                                .as_mut_ptr()
+                                .add(row * self.hidden)
+                                .copy_from_nonoverlapping(
+                                    self.input_ptr.ptr.add(token * self.hidden),
+                                    self.hidden,
+                                );
+                        }
+                        for (projection, scratch) in [
+                            (gate, gate_output.as_mut_ptr()),
+                            (up, up_output.as_mut_ptr()),
+                        ] {
+                            if use_amx {
+                                projection.run_packed(input.as_ptr(), None, scratch, rows, 1, 0);
+                            } else {
+                                projection.run_packed_avx(
+                                    input.as_ptr(),
+                                    None,
+                                    scratch,
+                                    rows,
+                                    1,
+                                    0,
+                                );
+                            }
+                        }
+                        for row in 0..rows {
+                            for col in (0..PANEL).step_by(32) {
+                                self.compute2(
+                                    gate_output.as_ptr().add(row * PANEL + col),
+                                    up_output.as_ptr().add(row * PANEL + col),
+                                    output.add(row * self.inter + col),
+                                );
+                            }
+                        }
+                    }
+                    begin = limit;
+                }
+            }
+        });
     }
 }
 
@@ -926,17 +1183,9 @@ impl ExpertsSiluTrait<f16> for ExpertMatMulSilu<f16> {
     fn compute2(&self, gate_row: *const f16, up_row: *const f16, c_row: *mut f16) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512fp16"))]
         unsafe {
-            // SiLU(g) * u using AVX-512 FP16: load, compute sigmoid, multiply.
-            // Use the fused kernel that does sigmoid + silu + mul in one pass.
-            // Since this is a single-row finalize, we call the block finalize
-            // with a 1-row "block" — it only processes row 0 with stride 32.
             let gate = _mm512_loadu_ph(gate_row);
             let up = _mm512_loadu_ph(up_row);
-            // sigmoid(g) = 1 / (1 + exp(-g)). We approximate via g * sigmoid(g).
-            // Use the existing sigmoid512 kernel.
-            let s = crate::kernel::x86_64::f16_512::activation::sigmoid512(gate);
-            let silu_g = _mm512_mul_ph(gate, s);
-            let result = _mm512_mul_ph(silu_g, up);
+            let result = crate::kernel::x86_64::f16_512::silu::silu_mul_vector(gate, up);
             _mm512_storeu_ph(c_row, result);
         }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512fp16")))]

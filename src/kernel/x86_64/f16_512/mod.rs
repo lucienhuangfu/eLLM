@@ -1,13 +1,13 @@
 pub mod activation;
 pub mod add;
 pub mod bitonic_sort;
-pub mod brgemm_attention;
 pub mod complex_mul;
 pub mod dot_product;
 pub mod experts_topk_softmax_norm;
 pub mod flash_attention;
 pub mod fused_gate_up_silu_mul_block;
 pub mod matmul_block;
+pub(super) mod matmul_vnni2;
 pub mod matmul_rms_complex;
 pub mod moe_down;
 pub mod moe_merge;
@@ -16,3 +16,5 @@ pub mod rms_norm;
 pub mod rope;
 pub mod silu;
 pub mod truncated_topk_softmax;
+
+pub use super::f16_amx::brgemm_attention;

@@ -12,7 +12,7 @@ const AMX_TILE_ROWS: usize = 16;
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
-struct TileConfig {
+pub(in crate::kernel::x86_64) struct TileConfig {
     palette: u8,
     start_row: u8,
     reserved_a0: [u8; 14],
@@ -37,6 +37,25 @@ impl Default for TileConfig {
 }
 
 impl TileConfig {
+    pub(in crate::kernel::x86_64) fn gemm(rows: usize, cols: usize) -> Self {
+        let mut cfg = Self {
+            palette: 1,
+            ..Self::default()
+        };
+        // TMM0/1 are C, TMM2 is A, and TMM3/4 are the packed B panels.
+        for (output, rhs, width) in [(0, 3, cols.min(16)), (1, 4, cols.saturating_sub(16))] {
+            if width != 0 {
+                cfg.colsb[output] = (width * 4) as u16;
+                cfg.rows[output] = rows as u8;
+                cfg.colsb[rhs] = (width * 4) as u16;
+                cfg.rows[rhs] = 16;
+            }
+        }
+        cfg.colsb[2] = 64;
+        cfg.rows[2] = rows as u8;
+        cfg
+    }
+
     #[inline(always)]
     fn fp16_dot_product() -> Self {
         let mut cfg = Self::default();
@@ -51,13 +70,13 @@ impl TileConfig {
     }
 
     #[inline(always)]
-    fn as_ptr(&self) -> *const u8 {
+    pub(in crate::kernel::x86_64) fn as_ptr(&self) -> *const u8 {
         self as *const Self as *const u8
     }
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn request_amx_permission() -> bool {
+pub(in crate::kernel::x86_64) unsafe fn request_amx_permission() -> bool {
     const SYS_ARCH_PRCTL: isize = 158;
     const ARCH_GET_XCOMP_PERM: usize = 0x1022;
     const ARCH_REQ_XCOMP_PERM: usize = 0x1023;
@@ -87,7 +106,7 @@ unsafe fn request_amx_permission() -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-unsafe fn request_amx_permission() -> bool {
+pub(in crate::kernel::x86_64) unsafe fn request_amx_permission() -> bool {
     true
 }
 

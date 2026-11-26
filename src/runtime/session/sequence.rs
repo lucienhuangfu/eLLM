@@ -7,6 +7,45 @@ use crate::num_traits::FromNumber;
 use crate::operators::send_sync_ptr::SharedMut;
 use crate::runtime::loader::{load_tiktoken, ChatTemplate};
 
+#[cfg(target_arch = "x86_64")]
+const AVX512_TOKEN_LANES: usize = 8;
+
+fn common_prefix_len_scalar(cached: &[usize], incoming: &[u32]) -> usize {
+    cached
+        .iter()
+        .zip(incoming)
+        .take_while(|&(&cached, &incoming)| cached as u32 == incoming)
+        .count()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn common_prefix_len_avx512(cached: &[usize], incoming: &[u32]) -> usize {
+    use std::arch::x86_64::{
+        _mm256_loadu_si256, _mm512_cmpneq_epi32_mask, _mm512_cvtepu32_epi64, _mm512_loadu_si512,
+    };
+
+    let len = cached.len().min(incoming.len());
+    let mut offset = 0;
+    while len - offset >= AVX512_TOKEN_LANES {
+        // SAFETY: Both slices contain eight readable tokens at offset. Loads allow unaligned addresses.
+        let (cached, incoming) = unsafe {
+            (
+                _mm512_loadu_si512(cached.as_ptr().add(offset).cast()),
+                _mm256_loadu_si256(incoming.as_ptr().add(offset).cast()),
+            )
+        };
+        // The even lanes hold the low 32 bits of each token, matching the scalar cast.
+        let mismatch = _mm512_cmpneq_epi32_mask(cached, _mm512_cvtepu32_epi64(incoming)) & 0x5555;
+        if mismatch != 0 {
+            return offset + mismatch.trailing_zeros() as usize / 2;
+        }
+        offset += AVX512_TOKEN_LANES;
+    }
+
+    offset + common_prefix_len_scalar(&cached[offset..], &incoming[offset..])
+}
+
 pub struct SlotSequence<T> {
     pub sequences: *mut usize,
     pub slot_temperature: Vec<T>,
@@ -104,18 +143,36 @@ where
     }
 
     pub fn token_ids(&self, slot_index: usize, begin: usize, end: usize) -> Vec<u32> {
+        self.token_slice(slot_index, begin, end)
+            .iter()
+            .map(|&id| id as u32)
+            .collect()
+    }
+
+    pub(super) fn cached_prefix_len(&self, slot_index: usize, end: usize, incoming: &[u32]) -> usize {
+        let cached = self.token_slice(slot_index, 0, end);
+        #[cfg(target_arch = "x86_64")]
+        if cached.len().min(incoming.len()) >= AVX512_TOKEN_LANES
+            && std::arch::is_x86_feature_detected!("avx512f")
+        {
+            // SAFETY: AVX-512F support was checked above.
+            return unsafe { common_prefix_len_avx512(cached, incoming) };
+        }
+
+        common_prefix_len_scalar(cached, incoming)
+    }
+
+    fn token_slice(&self, slot_index: usize, begin: usize, end: usize) -> &[usize] {
         let start = slot_index * self.slot_capacity + begin;
         let end = slot_index * self.slot_capacity + end;
         let capacity = self.slot_count * self.slot_capacity;
 
         if end <= start || end > capacity {
-            return Vec::new();
+            return &[];
         }
 
-        unsafe {
-            let token_slice = std::slice::from_raw_parts(self.sequences.add(start), end - start);
-            token_slice.iter().map(|&id| id as u32).collect()
-        }
+        // SAFETY: The range is within the initialized sequence buffer.
+        unsafe { std::slice::from_raw_parts(self.sequences.add(start), end - start) }
     }
 
     pub fn tokenize_messages(&self, messages: &[(&str, &str)]) -> Result<Vec<u32>, String> {

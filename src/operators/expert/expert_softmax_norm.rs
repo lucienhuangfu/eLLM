@@ -95,6 +95,7 @@ impl<T: Sqrt + Exp + Default + AddAssign + Sub<Output = T> + Copy> ExpertSoftmax
                         let pos = (&*self.routing.expert_counts.ptr.add(expert_idx))
                             .fetch_add(1, Ordering::AcqRel);
                         debug_assert!(pos < self.routing.capacity_per_expert);
+                        self.routing.record_compact_position(p2 + slot, pos);
                         let dst = self.routing.expert_offset(expert_idx, pos);
                         *self.routing.index_tensor.ptr.add(dst) = i;
                         *self.routing.score_tensor.ptr.add(dst) = *topk_values_ptr.add(p2 + slot);
@@ -102,6 +103,7 @@ impl<T: Sqrt + Exp + Default + AddAssign + Sub<Output = T> + Copy> ExpertSoftmax
                 }
             }
         }
+        unsafe { self.routing.finalize_compact_rows(task_size) };
     }
 }
 

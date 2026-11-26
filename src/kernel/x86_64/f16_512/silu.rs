@@ -1,7 +1,12 @@
-use std::arch::x86_64::{_mm512_load_ph, _mm512_mul_ph, _mm512_store_ph};
+use std::arch::x86_64::{__m512h, _mm512_load_ph, _mm512_mul_ph, _mm512_store_ph};
 use std::f16;
 
 use super::activation::sigmoid512;
+#[inline(always)]
+pub(crate) unsafe fn silu_mul_vector(gate: __m512h, up: __m512h) -> __m512h {
+    _mm512_mul_ph(_mm512_mul_ph(gate, sigmoid512(gate)), up)
+}
+
 #[inline(always)]
 pub fn silu(input_ptr: *const f16, output_ptr: *mut f16, length: usize) {
     unsafe {

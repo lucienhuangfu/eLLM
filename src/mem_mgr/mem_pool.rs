@@ -370,6 +370,20 @@ where
         self.get_block(name, shape).as_mut_ptr()
     }
 
+    /// Copy an allocated tensor range without creating a missing block.
+    ///
+    /// # Safety
+    /// The caller must ensure the selected range is initialized and no operator
+    /// is accessing it concurrently.
+    pub unsafe fn snapshot(&self, name: &str, start: usize, len: usize) -> Option<Vec<T>> {
+        let block = self.blocks.get(name)?;
+        let end = start.checked_add(len)?;
+        if end > block.len() {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(block.as_ptr().add(start), len) }.to_vec())
+    }
+
     pub fn get_scratch(&mut self, name: &str, len: usize, value: T) -> *mut T {
         self.get_or_allocate_full(name, len, Some(value))
             .as_mut_ptr()

@@ -60,7 +60,7 @@ where
     T: Copy + Add<Output = T> + Mul<Output = T> + Default,
 {
     pub fn new(
-        input_ptr: *const T,    // Expert outputs: [num_tokens,K,H]. expert 输出。
+        input_ptr: *const T,    // Expert outputs, with one row per route.
         residual_ptr: *const T, // Residual rows: [num_tokens,H]. residual 行。
         routing: ExpertRouting<T>,
         output_ptr: *mut T, // Merged output: [num_tokens,H]. 合并后的输出。
@@ -139,10 +139,13 @@ where
 
                     // Add all expert slots for this token.
                     // 累加当前 token 的所有 expert slot。
-                    let input_token_base =
-                        input_base.add(token_id * (num_experts_per_token * hidden_size));
                     for topk_slot in 0..num_experts_per_token {
-                        let expert_output_row = input_token_base.add(topk_slot * hidden_size);
+                        let slot = token_id * num_experts_per_token + topk_slot;
+                        let row = match self.routing.compact_rows {
+                            Some(rows) => *rows.ptr.add(slot),
+                            None => slot,
+                        };
+                        let expert_output_row = input_base.add(row * hidden_size);
                         self.merge_add(output_row, expert_output_row, hidden_size);
                     }
                 }
