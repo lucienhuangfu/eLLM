@@ -1,6 +1,6 @@
 #![feature(f16)]
 
-use ellm::auto::AutoTokenizer;
+use ellm::feature::AutoTokenizer;
 use std::f16;
 use std::sync::Arc;
 use std::time::Instant;

@@ -1,8 +1,8 @@
 #![feature(f16)]
 #![feature(sync_unsafe_cell)]
 
-use ellm::auto::AutoTokenizer;
 use ellm::config::GenerationConfig;
+use ellm::feature::AutoTokenizer;
 use ellm::mem_mgr::allocator::AlignedBox;
 use ellm::mem_mgr::mem_pool::GlobalMemPool;
 use ellm::operators::operator::Operator;

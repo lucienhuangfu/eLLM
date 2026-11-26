@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::auto::ChatTemplate;
+use crate::feature::ChatTemplate;
 use crate::num_traits::FromNumber;
 use crate::operators::send_sync_ptr::SharedMut;
 use crate::runtime::scheduler::Scheduler;

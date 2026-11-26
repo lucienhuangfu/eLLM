@@ -1,4 +1,4 @@
-use ellm::auto::AutoTokenizer;
+use ellm::feature::AutoTokenizer;
 use serde_json::json;
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 
-use crate::auto::{load_tiktoken, ChatTemplate};
+use crate::feature::{load_tiktoken, ChatTemplate};
 use crate::num_traits::FromNumber;
 use crate::operators::fake_echo::FakeEcho;
 use crate::operators::operator::Operator;

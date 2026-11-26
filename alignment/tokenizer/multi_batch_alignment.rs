@@ -1,6 +1,6 @@
 #![feature(f16)]
 
-use ellm::auto::AutoTokenizer;
+use ellm::feature::AutoTokenizer;
 
 const DEFAULT_PROMPTS: &[&str] = &[
     "你好，请用一句话介绍 Rust。",

@@ -4,9 +4,9 @@
 #![feature(min_specialization)]
 #![feature(sync_unsafe_cell)]
 
-pub mod auto;
 pub mod config;
 pub mod dspark;
+pub mod feature;
 pub mod kernel;
 pub mod mem_mgr;
 pub mod num_traits;

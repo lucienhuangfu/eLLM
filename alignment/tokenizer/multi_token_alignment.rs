@@ -1,6 +1,6 @@
 #![feature(f16)]
 
-use ellm::auto::AutoTokenizer;
+use ellm::feature::AutoTokenizer;
 
 fn main() -> anyhow::Result<()> {
     let model_dir = std::env::args()
