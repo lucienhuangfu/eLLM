@@ -18,6 +18,10 @@ static REGEX_SET: Lazy<RegexSet> = Lazy::new(|| {
         // Markov draft head: 跨 step 复用同一 buffer。
         // pattern 与 LAYER_SHARED_REGEX 对称，只是剥离的是 step<K>. 而非 layers.<N>.。
         r"model\.draft\.markov\.step\d+\.(.*)",
+        // ViT 视觉塔（model.visual.*）：weight/bias 走参数绑定臂（同 pattern 1），
+        // 其余（广播缓冲等）零分配。绑定模式必须在通用 visual 模式之前。
+        r"model\.visual\..*\.(weight|bias)$",
+        r"model\.visual\.(.*)",
     ])
     .unwrap()
 });
@@ -519,10 +523,10 @@ where
 
         for m in REGEX_SET.matches(name) {
             match m {
-                0 | 3..=6 => {
+                0 | 3..=6 | 9 => {
                     return self.get_or_allocate_full(name, size, None);
                 }
-                1 => {
+                1 | 8 => {
                     if self.blocks.contains_key(name) {
                         return self.blocks.get_mut(name).unwrap();
                     }
@@ -671,6 +675,53 @@ mod test {
     }
 
     #[test]
+    fn test_visual_weight_and_bias_binding() {
+        let mut parameters = HashMap::new();
+        parameters.insert(
+            "model.visual.patch_embed.proj.weight".to_string(),
+            vec![1.0f32, 2.0, 3.0, 4.0],
+        );
+        parameters.insert(
+            "model.visual.patch_embed.proj.bias".to_string(),
+            vec![5.0f32, 6.0],
+        );
+        let mut pool: MemPool<f32> = MemPool::new(parameters);
+
+        // weight/bias 叶子名绑定加载值（conv 权重 [2,2] 视图即展平 [4]）。
+        let w = pool.get(&"model.visual.patch_embed.proj.weight".to_string(), &[2, 2]);
+        let b = pool.get(&"model.visual.patch_embed.proj.bias".to_string(), &[2]);
+        unsafe {
+            assert_eq!(*w, 1.0);
+            assert_eq!(*w.add(3), 4.0);
+            assert_eq!(*b, 5.0);
+            assert_eq!(*b.add(1), 6.0);
+        }
+
+        // 非权重 visual 缓冲（不带 .weight/.bias 后缀）零分配，不绑参数。
+        let broadcast = pool.get(
+            &"model.visual.patch_embed.bias_broadcast".to_string(),
+            &[4, 2],
+        );
+        unsafe {
+            for i in 0..8 {
+                assert_eq!(*broadcast.add(i), 0.0);
+            }
+        }
+
+        // output 名仍先命中既有 model.*\.output 模式。
+        let out = pool.get(&"model.visual.patch_embed.output".to_string(), &[4, 2]);
+        assert!(!out.is_null());
+    }
+
+    #[test]
+    #[should_panic(expected = "Strict weight loading failed")]
+    fn test_strict_visual_bias_missing_panics() {
+        let parameters = HashMap::new();
+        let mut pool: MemPool<f32> = MemPool::new_strict(parameters);
+        let _ = pool.get(&"model.visual.patch_embed.proj.bias".to_string(), &[2]);
+    }
+
+    #[test]
     fn test_moe_expert_subblocks() {
         let prefix = "model.layers.0.mlp.";
         let mut parameters = HashMap::new();
@@ -767,7 +818,10 @@ mod test {
             pack_calls += 1;
             AlignedBox::<f32>::allocate_init(4, 3.0f32)
         });
-        assert!(!Arc::ptr_eq(&a1, &other), "different weight name → different entry");
+        assert!(
+            !Arc::ptr_eq(&a1, &other),
+            "different weight name → different entry"
+        );
         assert_eq!(pack_calls, 3);
     }
 }

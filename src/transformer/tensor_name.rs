@@ -9,6 +9,10 @@
 /// Root scope for model-level tensors (`model.embed_tokens.weight`, ...).
 pub const MODEL_SCOPE: &str = "model";
 
+/// Scope of the vision tower, matching the HF `model.visual.*` weight keys
+/// exactly (`model.visual.patch_embed.proj.weight`, ...).
+pub const VISUAL_SCOPE: &str = "model.visual";
+
 /// Scope of a single decoder layer, e.g. `model.layers.3`.
 pub fn layer_scope(layer_idx: usize) -> String {
     format!("{MODEL_SCOPE}.layers.{layer_idx}")

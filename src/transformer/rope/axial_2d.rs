@@ -6,7 +6,7 @@
 //! interleaved-pair table gathered here (first half pairs = H, second half = W).
 //!
 //! Thin variant over the shared axis core: only the pair->axis block map and the
-//! merge-granularity grid coordinate planning live here.
+//! full-resolution grid coordinate planning (merge-block order) live here.
 
 use std::collections::HashMap;
 
@@ -28,7 +28,7 @@ pub struct AxialRotaryEmbedding {
 
 impl AxialRotaryEmbedding {
     /// `rope_parameters`: rope_type defaults to "axial" (any other value panics, py L88-L89),
-    /// rope_theta defaults to 10000.0. `max_grid` bounds the merge-granularity coordinates.
+    /// rope_theta defaults to 10000.0. `max_grid` bounds the full-resolution coordinates.
     pub fn new(
         head_dim: usize,
         max_grid: usize,
@@ -71,7 +71,7 @@ impl AxialRotaryEmbedding {
     }
 
     /// Build the per-patch rope table `[N, head_dim]` (interleaved cos/sin pairs).
-    /// `position_ids` rows are (h, w) merge-granularity coordinates; pure gather, no trig.
+    /// `position_ids` rows are (h, w) full-resolution coordinates in merge-block order; pure gather, no trig.
     pub fn forward<T: FromNumber>(&self, position_ids: &[[usize; 2]]) -> Vec<T> {
         let positions: Vec<[usize; 3]> = position_ids.iter().map(|&[h, w]| [0, h, w]).collect();
         axis::gather_table(
@@ -84,13 +84,15 @@ impl AxialRotaryEmbedding {
     }
 }
 
-/// Merge-granularity (h, w) coordinates for every patch, aligned with the feature
-/// module row order `grid_t -> gh/m -> gw/m -> mh -> mw`: each merge-block coordinate
-/// repeats m*m times so every consecutive m*m rows form one merge group.
+/// Full-resolution (h, w) patch coordinates for every patch row, laid out in
+/// spatial-merge-block order matching the feature module row order
+/// `grid_t -> gh/m -> gw/m -> mh -> mw`: within each m*m merge group the rows are
+/// `(br*m+ir, bc*m+ic)` for `ir, ic in 0..m`.
 ///
-/// Semantics follow the Qwen-VL vision position convention (upstream
-/// vision_utils.get_vision_position_ids); verify against upstream when the
-/// third_party/transformers submodule is checked out.
+/// Verified against upstream vision_utils.get_vision_position_ids (source fetched
+/// 2026-12-02): meshgrid arange(h)/arange(w) reshaped to (h/m, m, w/m, m) and
+/// transposed to block-major order, repeated along t. The axial table capacity must
+/// therefore cover the full-resolution max(h, w), not max(h/m, w/m).
 pub fn grid_position_ids(grid_thw: &[[usize; 3]], merge_size: usize) -> Vec<[usize; 2]> {
     debug_assert!(merge_size > 0);
     let mut out = Vec::new();
@@ -98,10 +100,12 @@ pub fn grid_position_ids(grid_thw: &[[usize; 3]], merge_size: usize) -> Vec<[usi
         debug_assert!(gh % merge_size == 0 && gw % merge_size == 0);
         let (block_h, block_w) = (gh / merge_size, gw / merge_size);
         for _ in 0..t {
-            for h in 0..block_h {
-                for w in 0..block_w {
-                    for _ in 0..merge_size * merge_size {
-                        out.push([h, w]);
+            for br in 0..block_h {
+                for bc in 0..block_w {
+                    for ir in 0..merge_size {
+                        for ic in 0..merge_size {
+                            out.push([br * merge_size + ir, bc * merge_size + ic]);
+                        }
                     }
                 }
             }
@@ -217,16 +221,19 @@ mod test {
         // blog golden sample: grid [1, 86, 128], merge 2 -> 11008 patches
         let coords = grid_position_ids(&[[1, 86, 128]], 2);
         assert_eq!(coords.len(), 11008);
-        // merge-granularity bounds: 43 x 64 blocks
-        assert!(coords.iter().all(|&[h, w]| h < 43 && w < 64));
-        // first merge group: 4 consecutive rows share (0, 0)
-        assert_eq!(&coords[..4], &[[0, 0]; 4]);
-        // row order t -> bh -> bw -> m*m repeats: rows 4..8 = (0, 1)
-        assert_eq!(&coords[4..8], &[[0, 1]; 4]);
+        // full-resolution bounds: 86 x 128 patches
+        assert!(coords.iter().all(|&[h, w]| h < 86 && w < 128));
+        // first merge group: full-resolution rows (0,0),(0,1),(1,0),(1,1)
+        assert_eq!(&coords[..4], &[[0, 0], [0, 1], [1, 0], [1, 1]]);
+        // row order t -> bh -> bw -> mh -> mw: rows 4..8 = second block column
+        assert_eq!(&coords[4..8], &[[0, 2], [0, 3], [1, 2], [1, 3]]);
         // second block row starts at 64*4 = 256
-        assert_eq!(&coords[256..260], &[[1, 0]; 4]);
-        // last group = (42, 63)
-        assert_eq!(&coords[11004..], &[[42, 63]; 4]);
+        assert_eq!(&coords[256..260], &[[2, 0], [2, 1], [3, 0], [3, 1]]);
+        // last group = bottom-right merge block
+        assert_eq!(
+            &coords[11004..],
+            &[[84, 126], [84, 127], [85, 126], [85, 127]]
+        );
     }
 
     #[test]
