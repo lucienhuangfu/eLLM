@@ -38,6 +38,10 @@ pub struct VisionPlan {
     pub max_seqlen: usize,
     /// Total patch rows across the batch (`sum(t * h * w)`).
     pub total_patches: usize,
+    /// The request grids this plan was derived from, in batch order. Lets
+    /// consumers tile per-frame tables (frames of one grid are identical)
+    /// and derive per-image LLM token counts (`grid.prod() / merge²`).
+    pub grid_thw: Vec<[usize; 3]>,
 }
 
 /// Plan the encoder tables for a whole batch of grids. Pure request-level data;
@@ -63,32 +67,40 @@ pub fn plan_batch(grid_thw: &[[usize; 3]], config: &VisionConfig) -> VisionPlan 
             "grid h/w must be divisible by spatial_merge_size"
         );
         let (block_h, block_w) = (gh / merge, gw / merge);
-        for _ in 0..t {
-            // Merge-block row order, identical to the feature pixel row order.
-            for br in 0..block_h {
-                for bc in 0..block_w {
-                    for ir in 0..merge {
-                        for ic in 0..merge {
-                            let row = br * merge + ir;
-                            let col = bc * merge + ic;
-                            let (h_taps, h_weights) = interpolation_axis_taps(row, gh, side);
-                            let (w_taps, w_weights) = interpolation_axis_taps(col, gw, side);
-                            // 2D separable outer product, h outer / w inner.
-                            let mut indices = [0usize; 4];
-                            let mut weights = [0f32; 4];
-                            for a in 0..2 {
-                                for b in 0..2 {
-                                    indices[a * 2 + b] = h_taps[a] * side + w_taps[b];
-                                    weights[a * 2 + b] = h_weights[a] * w_weights[b];
-                                }
+        // Frames of one grid share identical per-frame tables: compute the
+        // first frame once, then tile it t-1 times (pure copy, no recompute).
+        let frame_start = interp_indices.len();
+        // Merge-block row order, identical to the feature pixel row order.
+        for br in 0..block_h {
+            for bc in 0..block_w {
+                for ir in 0..merge {
+                    for ic in 0..merge {
+                        let row = br * merge + ir;
+                        let col = bc * merge + ic;
+                        let (h_taps, h_weights) = interpolation_axis_taps(row, gh, side);
+                        let (w_taps, w_weights) = interpolation_axis_taps(col, gw, side);
+                        // 2D separable outer product, h outer / w inner.
+                        let mut indices = [0usize; 4];
+                        let mut weights = [0f32; 4];
+                        for a in 0..2 {
+                            for b in 0..2 {
+                                indices[a * 2 + b] = h_taps[a] * side + w_taps[b];
+                                weights[a * 2 + b] = h_weights[a] * w_weights[b];
                             }
-                            interp_indices.push(indices);
-                            interp_weights.push(weights);
                         }
+                        interp_indices.push(indices);
+                        interp_weights.push(weights);
                     }
                 }
             }
-            let segment = gh * gw;
+        }
+        let frame_end = interp_indices.len();
+        for _ in 1..t {
+            interp_indices.extend_from_within(frame_start..frame_end);
+            interp_weights.extend_from_within(frame_start..frame_end);
+        }
+        let segment = gh * gw;
+        for _ in 0..t {
             cu_seqlens.push(cu_seqlens.last().unwrap() + segment);
             max_seqlen = max_seqlen.max(segment);
         }
@@ -104,6 +116,7 @@ pub fn plan_batch(grid_thw: &[[usize; 3]], config: &VisionConfig) -> VisionPlan 
         cu_seqlens,
         max_seqlen,
         total_patches,
+        grid_thw: grid_thw.to_vec(),
     }
 }
 
@@ -238,6 +251,38 @@ mod test {
         // video frames repeat the same per-frame tables.
         assert_eq!(plan.interp_indices[16..20], plan.interp_indices[20..24]);
         assert_eq!(plan.position_ids[16..20], plan.position_ids[20..24]);
+    }
+
+    #[test]
+    fn test_video_frame_dedup_matches_per_frame_recompute() {
+        // t=3 video: tiled frames must be bit-identical to a per-frame
+        // recompute (single-frame plan_batch), and grid_thw round-trips.
+        let grids = [[3usize, 6, 8], [1, 4, 4], [2, 8, 6]];
+        let cfg = config(48, 2);
+        let plan = plan_batch(&grids, &cfg);
+        assert_eq!(plan.grid_thw, grids);
+        let mut n = 0usize;
+        for &[t, h, w] in &grids {
+            let single = plan_batch(&[[1, h, w]], &cfg);
+            let frame_rows = h * w;
+            for f in 0..t {
+                let base = n + f * frame_rows;
+                assert_eq!(
+                    &plan.interp_indices[base..base + frame_rows],
+                    &single.interp_indices[..frame_rows]
+                );
+                assert_eq!(
+                    &plan.interp_weights[base..base + frame_rows],
+                    &single.interp_weights[..frame_rows]
+                );
+                assert_eq!(
+                    &plan.position_ids[base..base + frame_rows],
+                    &single.position_ids[..frame_rows]
+                );
+            }
+            n += t * frame_rows;
+        }
+        assert_eq!(n, plan.total_patches);
     }
 
     #[test]

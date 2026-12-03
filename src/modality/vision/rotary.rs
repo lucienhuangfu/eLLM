@@ -56,7 +56,9 @@ where
     }
 
     /// Gather the per-patch rope rows for this request (outside the graph; the
-    /// gather Vec lives at request level, same as VisionPlan itself).
+    /// gather Vec lives at request level, same as VisionPlan itself). Frames of
+    /// one grid share identical coordinates, so only the first frame is
+    /// gathered; the remaining t-1 frames are tiled copies.
     pub fn update_plan(&mut self, plan: &VisionPlan) {
         let rows = plan.total_patches;
         let max_patches = self.table.shape[0];
@@ -73,10 +75,33 @@ where
         );
         debug_assert_eq!(plan.position_ids.len(), rows);
 
-        let gathered = self.axial.forward::<T>(&plan.position_ids);
-        unsafe {
-            std::ptr::copy_nonoverlapping(gathered.as_ptr(), self.table.data, gathered.len());
+        let head_dim = self.axial.head_dim;
+        let mut row_base = 0usize;
+        for &[t, gh, gw] in &plan.grid_thw {
+            let frame_rows = gh * gw;
+            // First frame: pure gather from the construction-time axis table.
+            let gathered = self
+                .axial
+                .forward::<T>(&plan.position_ids[row_base..row_base + frame_rows]);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    gathered.as_ptr(),
+                    self.table.data.add(row_base * head_dim),
+                    gathered.len(),
+                );
+                // Remaining frames: bit-identical tile of the first frame.
+                let frame_elems = frame_rows * head_dim;
+                let table = std::slice::from_raw_parts_mut(self.table.data, rows * head_dim);
+                for f in 1..t {
+                    table.copy_within(
+                        row_base * head_dim..row_base * head_dim + frame_elems,
+                        (row_base + f * frame_rows) * head_dim,
+                    );
+                }
+            }
+            row_base += t * frame_rows;
         }
+        debug_assert_eq!(row_base, rows);
     }
 
     /// The per-request rope table, consumed by VisionBlock attention.
@@ -152,6 +177,26 @@ mod test {
             for (g, e) in got.iter().zip(expect.iter()) {
                 assert!((f32::from(*g) - e).abs() < 1e-3);
             }
+        }
+    }
+
+    /// Frame tiling: a t=3 video plan gathers only the first frame and copies
+    /// the rest; the table must stay bit-identical to a full-position gather.
+    #[test]
+    fn test_update_plan_video_tiling_matches_full_gather() {
+        f32::init_global(HashMap::new());
+        let config = VisionConfig::default();
+        let head_dim = config.hidden_size / config.num_heads;
+        let plan = plan_batch(&[[3, 4, 4]], &config); // 48 rows, 3 identical frames
+        let mut rotary = VisionRotary::<f32>::new(&config, 48, 8, VISUAL_SCOPE);
+        rotary.update_plan(&plan);
+
+        let expect =
+            AxialRotaryEmbedding::new(head_dim, 8, None).forward::<f32>(&plan.position_ids);
+        unsafe {
+            let got = std::slice::from_raw_parts(rotary.table().data, 48 * head_dim);
+            // Same gather source and order: exact equality, frame copies included.
+            assert_eq!(got, &expect[..]);
         }
     }
 

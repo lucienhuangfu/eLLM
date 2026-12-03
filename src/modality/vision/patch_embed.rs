@@ -133,7 +133,8 @@ where
     /// (fp32 accumulation), absorbing HF's `hidden += pos_embeds` step into the
     /// GEMM residual. Request-level, outside the graph; rows beyond the plan
     /// keep the construction-time bias baseline (padded-row outputs are never
-    /// consumed downstream).
+    /// consumed downstream). Frames of one grid carry identical rows, so only
+    /// the first frame is recomputed; the remaining t-1 frames are tiled copies.
     pub fn update_plan(&mut self, plan: &VisionPlan) {
         let rows = plan.total_patches;
         let max_patches = self.bias_broadcast.shape[0];
@@ -150,18 +151,33 @@ where
             let table =
                 std::slice::from_raw_parts(self.pos_table.data, self.pos_table.element_count());
             let residual = std::slice::from_raw_parts_mut(self.bias_broadcast.data, rows * hidden);
-            for m in 0..rows {
-                let indices = plan.interp_indices[m];
-                let weights = plan.interp_weights[m];
-                for j in 0..hidden {
-                    let mut acc: f32 = bias[j].into();
-                    for k in 0..4 {
-                        let tap: f32 = table[indices[k] * hidden + j].into();
-                        acc += weights[k] * tap;
+            let mut row_base = 0usize;
+            for &[t, gh, gw] in &plan.grid_thw {
+                let frame_rows = gh * gw;
+                // First frame: fp32 bias + 4-tap interpolated pos_embed refill.
+                for m in row_base..row_base + frame_rows {
+                    let indices = plan.interp_indices[m];
+                    let weights = plan.interp_weights[m];
+                    for j in 0..hidden {
+                        let mut acc: f32 = bias[j].into();
+                        for k in 0..4 {
+                            let tap: f32 = table[indices[k] * hidden + j].into();
+                            acc += weights[k] * tap;
+                        }
+                        residual[m * hidden + j] = T::from_f32(acc);
                     }
-                    residual[m * hidden + j] = T::from_f32(acc);
                 }
+                // Remaining frames: bit-identical tile of the first frame.
+                let frame_elems = frame_rows * hidden;
+                for f in 1..t {
+                    residual.copy_within(
+                        row_base * hidden..row_base * hidden + frame_elems,
+                        (row_base + f * frame_rows) * hidden,
+                    );
+                }
+                row_base += t * frame_rows;
             }
+            debug_assert_eq!(row_base, rows);
         }
     }
 }
@@ -321,6 +337,57 @@ mod test {
                         (got - acc).abs() < 1e-5,
                         "row {m} col {j}: got {got}, expect {acc}"
                     );
+                }
+            }
+            for m in plan.total_patches..max_patches {
+                assert_eq!(&residual[m * hidden..(m + 1) * hidden], &bias[..]);
+            }
+        }
+    }
+
+    /// Frame tiling: a t=3 video plan refills only the first frame and copies
+    /// the rest; every row must stay bit-identical to the per-row fp32 golden
+    /// reference computed over all plan rows.
+    #[test]
+    fn test_update_plan_video_tiling_matches_per_row_golden() {
+        let config = VisionConfig::default();
+        let hidden = config.hidden_size;
+        let num_pos = config.num_position_embeddings;
+        let plan = plan_batch(&[[3, 4, 4]], &config); // 48 rows, 3 identical frames
+        let max_patches = 50;
+
+        let pos: Vec<f32> = (0..num_pos * hidden)
+            .map(|i| (((i * 31) % 89) as f32 - 44.0) / 400.0)
+            .collect();
+        let bias: Vec<f32> = (0..hidden)
+            .map(|j| ((j * 13) % 29) as f32 / 100.0 - 0.14)
+            .collect();
+        let mut parameters = HashMap::new();
+        parameters.insert(
+            format!("{VISUAL_SCOPE}.patch_embed.proj.weight"),
+            vec![0.0f32; hidden * 1536],
+        );
+        parameters.insert(
+            format!("{VISUAL_SCOPE}.patch_embed.proj.bias"),
+            bias.clone(),
+        );
+        parameters.insert(format!("{VISUAL_SCOPE}.pos_embed.weight"), pos.clone());
+        f32::init_global(parameters);
+
+        let mut embed = PatchEmbed::<f32>::new(&config, max_patches, VISUAL_SCOPE);
+        embed.update_plan(&plan);
+        unsafe {
+            let residual =
+                std::slice::from_raw_parts(embed.bias_broadcast.data, max_patches * hidden);
+            for m in 0..plan.total_patches {
+                for j in 0..hidden {
+                    let mut acc = bias[j];
+                    for k in 0..4 {
+                        acc +=
+                            plan.interp_weights[m][k] * pos[plan.interp_indices[m][k] * hidden + j];
+                    }
+                    // Same fp32 accumulation order as update_plan: exact equality.
+                    assert_eq!(residual[m * hidden + j], acc, "row {m} col {j}");
                 }
             }
             for m in plan.total_patches..max_patches {
