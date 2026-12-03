@@ -29,7 +29,7 @@ pub mod chat_template;
 mod config;
 pub mod configuration;
 mod image;
-mod kernel;
+pub mod kernel;
 pub mod tokenizer;
 
 pub use chat_template::ChatTemplate;
@@ -45,7 +45,7 @@ use crate::config::vision_config::VisionConfig;
 use crate::tensor::Tensor;
 
 /// 输出 tensor 名：须命中 mem_pool `REGEX_SET` 的 `model.*\.output` 模式。
-const PIXEL_VALUES_TENSOR_NAME: &str = "model.feature.pixel_values.output";
+pub(crate) const PIXEL_VALUES_TENSOR_NAME: &str = "model.feature.pixel_values.output";
 
 /// 图像特征提取门面：配置 + 预处理 + Tensor 包装。
 #[derive(Debug, Clone)]
@@ -72,6 +72,20 @@ impl FeatureOutput {
     pub fn total_patches(&self) -> usize {
         self.pixel_values.shape[0]
     }
+}
+
+/// 单图预处理元信息（标量版 FeatureOutput 元数据）：供静态图管线
+/// 每请求 update 后收集，不含 tensor 本体。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeatureMeta {
+    /// `[grid_t, grid_h, grid_w]`（patch 单位），单图恒 `grid_t = 1`。
+    pub grid_thw: [usize; 3],
+    /// 每 patch 特征维度 = `C * temporal_patch_size * patch_size²`。
+    pub patch_dim: usize,
+    /// Merger 压缩后的 LLM token 数 = `grid.prod() / merge²`。
+    pub num_llm_tokens: usize,
+    /// 本图 patch 行数 = `grid.prod()`。
+    pub total_patches: usize,
 }
 
 impl ImageFeatureExtractor {

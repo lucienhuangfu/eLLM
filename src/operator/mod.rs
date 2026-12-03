@@ -1,7 +1,8 @@
 pub mod assign;
 pub mod attention;
-pub mod fake_echo;
 pub mod dispatch;
+pub mod fake_echo;
+pub mod image;
 pub mod rms;
 pub mod send_sync_ptr;
 pub use dispatch::Operator;
@@ -49,10 +50,10 @@ pub mod testing {
 pub mod routing {
     pub use super::matmul::matmul_sigmoid::MatMulSigmoid;
     pub use super::matmul::matmul_topk::MatMulTopK;
-    pub use super::sparse_moe::softmax_norm::MoeSoftmaxNorm;
-    pub use super::sparse_moe::topk_norm::MoeTopkNorm;
     pub use super::softmax::SampleTokens;
     pub use super::softmax::TopKSoftmax;
+    pub use super::sparse_moe::softmax_norm::MoeSoftmaxNorm;
+    pub use super::sparse_moe::topk_norm::MoeTopkNorm;
 }
 
 pub mod softmax;

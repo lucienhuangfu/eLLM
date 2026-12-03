@@ -1,6 +1,7 @@
 use crate::num_traits::NegInfinity;
 use crate::num_traits::{Exp, FromNumber, Sigmoid, Sqrt};
 use crate::operator::fake_echo::FakeEcho;
+use crate::operator::image::ImagePreprocess;
 use crate::runtime::SequenceSlice;
 use crate::runtime::SlotState;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
@@ -16,12 +17,12 @@ use crate::operator::routing::TopKSoftmax;
 use crate::operator::linear::{GatedAttention, MatMul, MatMul3, MatMulAdd};
 // use super::mul::matmul_silu_mul_matmul::MatMulSilu;
 use crate::operator::attention::linear_attention::FusedGatedDeltaRule;
-use crate::operator::sparse_moe::{
-    SharedDown, SharedGateUp, SharedMergeAdd, NonSharedDown, NonSharedGateUp, NonSharedMergeAdd,
-};
 use crate::operator::movement::HeadLookup;
 use crate::operator::movement::LiftVector;
 use crate::operator::routing::MatMulTopK;
+use crate::operator::sparse_moe::{
+    NonSharedDown, NonSharedGateUp, NonSharedMergeAdd, SharedDown, SharedGateUp, SharedMergeAdd,
+};
 use crate::operator::transform::AddZipMap;
 use crate::operator::transform::SigmoidMap;
 use crate::operator::transform::SigmoidMulZipMap;
@@ -63,6 +64,7 @@ pub enum Operator<T>
     RMS(RMS<T>),
     SigmoidMap(SigmoidMap<T>),
     FakeEcho(FakeEcho),
+    ImagePreprocess(ImagePreprocess),
     SiluMulZipMap(SiluMulZipMap<T>),
     SigmoidMulZipMap(SigmoidMulZipMap<T>),
     SampleTokens(SampleTokens<T>),
@@ -308,6 +310,9 @@ where
             Self::FakeEcho(operator) => {
                 operator.run(total_size, cpu_num, thread_id, computing_slices, slot_list);
             }
+            Self::ImagePreprocess(operator) => {
+                operator.run(total_size, cpu_num, thread_id);
+            }
         }
     }
 
@@ -335,6 +340,7 @@ where
             Self::RMS(_) => "RMS",
             Self::SigmoidMap(_) => "SigmoidMap",
             Self::FakeEcho(_) => "FakeEcho",
+            Self::ImagePreprocess(_) => "ImagePreprocess",
             Self::SiluMulZipMap(_) => "SiluMulZipMap",
             Self::SigmoidMulZipMap(_) => "SigmoidMulZipMap",
             Self::SampleTokens(_) => "SampleTokens",
@@ -355,8 +361,8 @@ unsafe impl<T> Sync for Operator<T> where T: PartialOrd + Copy {}
 mod test {
     use super::*;
     use crate::kernel::common::matmul_params::MatMulParams;
-    use crate::operator::sparse_moe::routing::MoeRouting;
     use crate::operator::send_sync_ptr::SharedMut;
+    use crate::operator::sparse_moe::routing::MoeRouting;
     use crate::runtime::SequenceSlice;
     use crate::runtime::{Phase, Scheduler, SessionMode, SlotManager, SlotState};
     use approx::assert_ulps_eq;
@@ -385,7 +391,9 @@ mod test {
         num_tokens: usize,
         num_topk: usize,
     ) -> MoeRouting<T> {
-        unsafe { crate::operator::sparse_moe::routing::empty_routing(num_experts, num_tokens, num_topk) }
+        unsafe {
+            crate::operator::sparse_moe::routing::empty_routing(num_experts, num_tokens, num_topk)
+        }
     }
 
     fn dense_routing(

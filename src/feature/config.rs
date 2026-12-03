@@ -103,6 +103,20 @@ impl PreprocessConfig {
         3 * self.temporal_patch_size * self.patch_size * self.patch_size
     }
 
+    /// 单图 patch 行数上界：smart_resize 的 max 分支 floor 保证
+    /// `resized_h * resized_w <= max_pixels`。min_pixels 的 ceil 分支在
+    /// min≈max 的病态配置下可能越界，由调用方容量断言兜底报错。
+    pub fn max_patches_per_image(&self) -> usize {
+        self.effective_max_pixels() / (self.patch_size * self.patch_size)
+    }
+
+    /// 全分辨率网格长边（patch 单位）上界：短边 >= factor，故
+    /// 长边像素 <= max_pixels / factor。全景图长边可远超 sqrt(max_pixels)，
+    /// 不能用平方根估界。+1 作安全余量。
+    pub fn max_grid_side(&self) -> usize {
+        self.effective_max_pixels() / (self.patch_size * self.factor()) + 1
+    }
+
     /// 从模型目录加载：优先嵌套 `processor_config.json` 的 `image_processor`
     /// 子对象，其次 `preprocessor_config.json`（对齐 HF 优先级）。
     pub fn load_from_dir(dir: impl AsRef<Path>) -> anyhow::Result<Self> {
@@ -206,6 +220,37 @@ mod tests {
         )
         .unwrap();
         assert!(PreprocessConfig::load_from_dir(dir.path()).is_err());
+    }
+
+    #[test]
+    fn capacity_bounds_derive_from_max_pixels() {
+        use crate::feature::kernel::smart_resize;
+        let cfg = PreprocessConfig::default();
+        // 默认 max_pixels = 28*28*1280 = 1003520，patch=16，factor=32。
+        assert_eq!(cfg.max_patches_per_image(), 1003520 / 256); // 3920
+        assert_eq!(cfg.max_grid_side(), 1003520 / (16 * 32) + 1); // 1961
+
+        // 小预算配置：64×64 → 每图至多 16 patch，长边网格上界 9。
+        let small = PreprocessConfig {
+            max_pixels: Some(64 * 64),
+            ..Default::default()
+        };
+        assert_eq!(small.max_patches_per_image(), 16);
+        assert_eq!(small.max_grid_side(), 4096 / 512 + 1); // 9
+
+        // 上界确实包住 smart_resize 结果（含全景图长边路径）。
+        for (h, w) in [(64, 64), (2000, 2000), (32, 100000), (100, 70)] {
+            if let Ok((rh, rw)) = smart_resize(
+                h,
+                w,
+                small.factor(),
+                small.effective_min_pixels(),
+                small.effective_max_pixels(),
+            ) {
+                assert!((rh / 16) * (rw / 16) <= small.max_patches_per_image());
+                assert!((rh / 16).max(rw / 16) <= small.max_grid_side());
+            }
+        }
     }
 
     #[test]

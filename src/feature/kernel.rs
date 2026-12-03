@@ -7,8 +7,10 @@
 //! - patch 行序：`grid_t → (grid_h/merge) → (grid_w/merge) → merge_h → merge_w`。
 //!
 //! 融合要点：
-//! - patch 局部可分离双三次：每 patch 只物化 `(源行跨度 × P)` 的局部缓冲，
-//!   无全图中间 f32；系数表每图预计算一次，全图共享查表。
+//! - 逐输出行可分离双三次：每个输出行只物化其 4 个 y-tap 源行的水平
+//!   插值（`4*P` scratch，与源图尺寸无关），无全图中间 f32；系数表每图
+//!   预计算一次，全图共享查表。行核 `fill_row` 零分配，供 CPU 路径与
+//!   `operator::image::ImagePreprocess` 算子共享。
 //! - 仿射后置：双三次线性且 Keys 核权重和为 1，rescale/normalize 与之可交换，
 //!   每个输出元素只做一次 `a[c]*x + b[c]`。
 //! - t=2 等值帧块复制：单图为视频兼容复制出的两帧逐位相同
@@ -153,7 +155,7 @@ fn cubic_weight(x: f32) -> f32 {
 
 /// 系数表：每个目标坐标的 4 个 (源索引, 权重)，索引已边界钳制。
 /// 每图每轴只算一次，全图所有通道与 patch 共享查表。
-fn build_taps(src_len: usize, dst_len: usize) -> Vec<[(usize, f32); 4]> {
+pub(crate) fn build_taps(src_len: usize, dst_len: usize) -> Vec<[(usize, f32); 4]> {
     let scale = src_len as f32 / dst_len as f32;
     let last = src_len as i64 - 1;
     (0..dst_len)
@@ -171,12 +173,24 @@ fn build_taps(src_len: usize, dst_len: usize) -> Vec<[(usize, f32); 4]> {
         .collect()
 }
 
+/// 把 build_taps 的 (索引, 权重) 对表平铺为 idx/w 两条数组（每目标坐标
+/// 连续 4 项），供图外侧缓冲以 `ConstPtr<usize>`/`ConstPtr<f32>` 捕获。
+pub(crate) fn flatten_taps(taps: &[[(usize, f32); 4]]) -> (Vec<usize>, Vec<f32>) {
+    let mut idx = Vec::with_capacity(taps.len() * 4);
+    let mut w = Vec::with_capacity(taps.len() * 4);
+    for tap in taps {
+        for &(i, weight) in tap {
+            idx.push(i);
+            w.push(weight);
+        }
+    }
+    (idx, w)
+}
+
 /// 融合内核：把单图 resize + normalize + patchify 的结果直写 `dst`
 /// （本图行段，长度 = `plan.rows() * cfg.patch_dim()`）。
 ///
-/// 每 patch 独立计算：水平 pass 只物化 `(源行跨度 × P)` 局部缓冲，
-/// 垂直 pass 采样后做仿射 `a[c]*x + b[c]` 写入 `[C,T=0,Ph,Pw]` 块，
-/// t≥1 块按通道复制（等值帧契约）。
+/// 逐 patch 行调用零分配行核 [`fill_row`]；行序与坐标分解在此完成。
 pub fn fill_pixel_values(
     img: &RgbImage,
     plan: &ImagePlan,
@@ -195,10 +209,8 @@ pub fn fill_pixel_values(
         dst.len()
     );
 
-    let rh = plan.resized_h;
-    let rw = plan.resized_w;
-    let x_taps = build_taps(img.width, rw);
-    let y_taps = build_taps(img.height, rh);
+    let (x_idx, x_w) = flatten_taps(&build_taps(img.width, plan.resized_w));
+    let (y_idx, y_w) = flatten_taps(&build_taps(img.height, plan.resized_h));
 
     // 仿射后置：out = px * (rescale/std) + (-mean/std)。
     let mut affine_a = [0.0f32; 3];
@@ -208,14 +220,9 @@ pub fn fill_pixel_values(
         affine_b[c] = -cfg.image_mean[c] / cfg.image_std[c];
     }
 
-    // 水平 pass 局部缓冲：p 个输出行的源行跨度上界 ≈ p*scale + 4。
-    let y_scale = img.height as f32 / rh as f32;
-    let max_span = (p as f32 * y_scale).ceil() as usize + 4;
-    let mut hbuf = vec![0.0f32; max_span * p];
-
+    let mut hbuf = vec![0.0f32; 4 * p];
     let hb_count = plan.grid[1] / m;
     let wb_count = plan.grid[2] / m;
-    let block = p * p;
 
     for r in 0..rows {
         // 行序：grid_t → hb → wb → mh → mw（mw 最快）
@@ -225,50 +232,89 @@ pub fn fill_pixel_values(
         let hb = (r / (m * m * wb_count)) % hb_count;
         let y0 = (hb * m + mh) * p;
         let x0 = (wb * m + mw) * p;
-        let row_base = r * patch_dim;
+        fill_row(
+            img.data,
+            img.width,
+            &x_idx,
+            &x_w,
+            &y_idx,
+            &y_w,
+            y0,
+            x0,
+            &affine_a,
+            &affine_b,
+            p,
+            t,
+            patch_dim,
+            &mut hbuf,
+            &mut dst[r * patch_dim..(r + 1) * patch_dim],
+        );
+    }
+}
 
-        // 本 patch 的 p 个输出行所需的源行区间。
-        let mut sy_min = usize::MAX;
-        let mut sy_max = 0usize;
-        for yy in y0..y0 + p {
-            for &(idx, _) in &y_taps[yy] {
-                sy_min = sy_min.min(idx);
-                sy_max = sy_max.max(idx);
-            }
-        }
-        let span = sy_max - sy_min + 1;
-        debug_assert!(span <= max_span);
+/// 单 patch 行融合行核（零分配，CPU 路径与 ImagePreprocess 算子共享的
+/// 数学真源）：把输出行 `(y0, x0)` 起的 `p×p` patch 写入 `dst_row`。
+///
+/// 逐输出行策略：每个输出行 ph 只物化其 4 个 y-tap 源行的水平插值
+/// （`hbuf[4*p]`，与源图尺寸无关），再垂直 4-tap 点积 + 仿射；
+/// 逐元素运算顺序与可分离双三次定义一致。t≥1 等值帧按通道块复制。
+///
+/// `x_idx`/`x_w`、`y_idx`/`y_w` 为平铺的全分辨率系数表（flatten_taps
+/// 产物，每目标坐标连续 4 项）；`hbuf` 长度须 >= `4*p`；`dst_row` 长度
+/// 须为 `patch_dim = 3*t*p*p`。
+pub fn fill_row(
+    src: &[u8],
+    src_w: usize,
+    x_idx: &[usize],
+    x_w: &[f32],
+    y_idx: &[usize],
+    y_w: &[f32],
+    y0: usize,
+    x0: usize,
+    affine_a: &[f32; 3],
+    affine_b: &[f32; 3],
+    p: usize,
+    t: usize,
+    patch_dim: usize,
+    hbuf: &mut [f32],
+    dst_row: &mut [f32],
+) {
+    debug_assert!(hbuf.len() >= 4 * p);
+    debug_assert_eq!(dst_row.len(), patch_dim);
+    debug_assert!(x_idx.len() >= (x0 + p) * 4 && x_w.len() >= (x0 + p) * 4);
+    debug_assert!(y_idx.len() >= (y0 + p) * 4 && y_w.len() >= (y0 + p) * 4);
+    let block = p * p;
 
-        for c in 0..3 {
-            // 水平 pass：源行条带 × p 个输出列。
-            for (ri, sy) in (sy_min..=sy_max).enumerate() {
-                let src_row = sy * img.width * 3 + c;
+    for c in 0..3 {
+        let t0_off = c * t * block;
+        for ph in 0..p {
+            let yt = (y0 + ph) * 4;
+            // 水平 pass：本输出行的 4 个 tap 源行 × p 个输出列。
+            for k in 0..4 {
+                let src_row = y_idx[yt + k] * src_w * 3 + c;
                 for j in 0..p {
+                    let xt = (x0 + j) * 4;
                     let mut acc = 0.0f32;
-                    for &(idx, w) in &x_taps[x0 + j] {
-                        acc += img.data[src_row + idx * 3] as f32 * w;
+                    for k2 in 0..4 {
+                        acc += src[src_row + x_idx[xt + k2] * 3] as f32 * x_w[xt + k2];
                     }
-                    hbuf[ri * p + j] = acc;
+                    hbuf[k * p + j] = acc;
                 }
             }
             // 垂直 pass + 仿射，写 [C, T=0, Ph, Pw] 块。
-            let t0_off = c * t * block;
-            for ph in 0..p {
-                let taps = &y_taps[y0 + ph];
-                for pw in 0..p {
-                    let mut acc = 0.0f32;
-                    for &(idx, w) in taps {
-                        acc += hbuf[(idx - sy_min) * p + pw] * w;
-                    }
-                    dst[row_base + t0_off + ph * p + pw] = affine_a[c] * acc + affine_b[c];
+            for pw in 0..p {
+                let mut acc = 0.0f32;
+                for k in 0..4 {
+                    acc += hbuf[k * p + pw] * y_w[yt + k];
                 }
+                dst_row[t0_off + ph * p + pw] = affine_a[c] * acc + affine_b[c];
             }
-            // t≥1 等值帧：按通道块复制。
-            for ti in 1..t {
-                let src_off = row_base + t0_off;
-                let dst_off = row_base + (c * t + ti) * block;
-                dst.copy_within(src_off..src_off + block, dst_off);
-            }
+        }
+        // t≥1 等值帧：按通道块复制。
+        for ti in 1..t {
+            let src_off = t0_off;
+            let dst_off = (c * t + ti) * block;
+            dst_row.copy_within(src_off..src_off + block, dst_off);
         }
     }
 }
