@@ -9,7 +9,7 @@ use crate::config::{GenerationConfig, ResolvedConfig, TextConfig};
 use crate::mem_mgr::allocator::AlignedBox;
 use crate::mem_mgr::mem_pool::GlobalMemPool;
 use crate::modality::TextModel;
-use crate::operators::send_sync_ptr::SharedMut;
+use crate::operator::send_sync_ptr::SharedMut;
 use crate::runtime::scheduler::Scheduler;
 use crate::runtime::session::{build_slot_sequence, SlotSequence};
 use crate::runtime::session::{SessionMode, SlotManager, SlotState};

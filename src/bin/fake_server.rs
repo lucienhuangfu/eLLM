@@ -1,8 +1,8 @@
 #![feature(f16)]
 
-use ellm::operators::operator::Operator;
-use ellm::operators::send_sync_ptr::SharedMut;
-use ellm::operators::testing::FakeEcho;
+use ellm::operator::send_sync_ptr::SharedMut;
+use ellm::operator::testing::FakeEcho;
+use ellm::operator::Operator;
 use ellm::runtime::{
     build_slot_sequence, ExecutorPool, Scheduler, SessionMode, SlotManager, SlotState,
 };

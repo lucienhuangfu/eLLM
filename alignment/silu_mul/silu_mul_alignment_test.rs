@@ -1,4 +1,4 @@
-use ellm::operators::transform::SiluMulZipMap;
+use ellm::operator::transform::SiluMulZipMap;
 use std::io::Read;
 use std::path::Path;
 

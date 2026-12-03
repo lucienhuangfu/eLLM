@@ -5,12 +5,12 @@ use crate::kernel::common::matmul_params::MatMulParams;
 use crate::mem_mgr::mem_pool::GlobalMemPool;
 use crate::num_traits::NegInfinity;
 use crate::num_traits::{Exp, Sigmoid, Sqrt};
-use crate::operators::operator::Operator;
-use crate::operators::routing::{MatMulSigmoid, MoeSoftmaxNorm, MoeTopkNorm, TopKSoftmax};
-use crate::operators::sparse_moe::routing::{compact_moe_enabled, MoeRouting};
-use crate::operators::sparse_moe::{
+use crate::operator::routing::{MatMulSigmoid, MoeSoftmaxNorm, MoeTopkNorm, TopKSoftmax};
+use crate::operator::sparse_moe::routing::{compact_moe_enabled, MoeRouting};
+use crate::operator::sparse_moe::{
     NonSharedDown, NonSharedGateUp, NonSharedMergeAdd, SharedDown, SharedGateUp, SharedMergeAdd,
 };
+use crate::operator::Operator;
 
 use super::{GlobalOperatorQueue, Tensor};
 
@@ -458,10 +458,10 @@ where
             ptr
         };
         MoeRouting {
-            expert_counts: crate::operators::send_sync_ptr::MutPtr { ptr: expert_counts },
-            index_tensor: crate::operators::send_sync_ptr::MutPtr { ptr: index_tensor },
-            score_tensor: crate::operators::send_sync_ptr::MutPtr { ptr: score_tensor },
-            topk_indices: crate::operators::send_sync_ptr::MutPtr { ptr: topk_indices },
+            expert_counts: crate::operator::send_sync_ptr::MutPtr { ptr: expert_counts },
+            index_tensor: crate::operator::send_sync_ptr::MutPtr { ptr: index_tensor },
+            score_tensor: crate::operator::send_sync_ptr::MutPtr { ptr: score_tensor },
+            topk_indices: crate::operator::send_sync_ptr::MutPtr { ptr: topk_indices },
             num_experts,
             num_tokens,
             num_topk,

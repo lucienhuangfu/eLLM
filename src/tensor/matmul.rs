@@ -3,9 +3,9 @@ use std::ops::{AddAssign, Neg, Sub};
 use crate::kernel::common::matmul_params::MatMulParams;
 use crate::mem_mgr::mem_pool::GlobalMemPool;
 use crate::num_traits::{Exp, NegInfinity, Sigmoid, Sqrt};
-use crate::operators::linear::{GatedAttention, MatMul, MatMul3, MatMulAdd};
-use crate::operators::operator::Operator;
-use crate::operators::routing::MatMulTopK;
+use crate::operator::linear::{GatedAttention, MatMul, MatMul3, MatMulAdd};
+use crate::operator::routing::MatMulTopK;
+use crate::operator::Operator;
 
 use super::storage::leaked_aligned_ptr;
 use super::{GlobalOperatorQueue, Tensor};

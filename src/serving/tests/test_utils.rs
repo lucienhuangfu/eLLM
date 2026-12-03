@@ -8,9 +8,9 @@ use tower::ServiceExt;
 
 use crate::feature::{load_tiktoken, ChatTemplate};
 use crate::num_traits::FromNumber;
-use crate::operators::fake_echo::FakeEcho;
-use crate::operators::operator::Operator;
-use crate::operators::send_sync_ptr::SharedMut;
+use crate::operator::fake_echo::FakeEcho;
+use crate::operator::send_sync_ptr::SharedMut;
+use crate::operator::Operator;
 use crate::runtime::executor::executor_pool::ExecutorPool;
 use crate::runtime::scheduler::Scheduler;
 use crate::runtime::session::{Phase, SessionMode, SlotManager, SlotSequence, SlotState};

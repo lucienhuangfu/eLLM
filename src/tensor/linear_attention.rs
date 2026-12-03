@@ -2,8 +2,8 @@ use std::ops::{AddAssign, Neg, Sub};
 
 use crate::mem_mgr::mem_pool::GlobalMemPool;
 use crate::num_traits::{Exp, NegInfinity, Sigmoid, Sqrt};
-use crate::operators::attention::linear_attention::FusedGatedDeltaRule;
-use crate::operators::operator::Operator;
+use crate::operator::attention::linear_attention::FusedGatedDeltaRule;
+use crate::operator::Operator;
 
 use super::{GlobalOperatorQueue, Tensor};
 

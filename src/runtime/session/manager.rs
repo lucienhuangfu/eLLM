@@ -9,7 +9,7 @@ use tokio::sync::{Mutex as TokioMutex, Notify};
 use super::sequence::SlotSequence;
 use super::slot::{Phase, SessionHandle, SessionMode, SlotState};
 use crate::num_traits::FromNumber;
-use crate::operators::send_sync_ptr::SharedMut;
+use crate::operator::send_sync_ptr::SharedMut;
 use crate::serving::{ApiError, ApiResult, ChatMessage};
 
 // ── SlotManager ────────────────────────────────────────────

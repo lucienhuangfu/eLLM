@@ -1,6 +1,6 @@
 use super::*;
 use crate::mem_mgr::mem_pool::GlobalMemPool;
-use crate::operators::sparse_moe::routing::routing_from_dense;
+use crate::operator::sparse_moe::routing::routing_from_dense;
 use crate::runtime::scheduler::task::SequenceSlice;
 use crate::tensor::GlobalOperatorQueue;
 use approx::{assert_abs_diff_eq, assert_ulps_eq};

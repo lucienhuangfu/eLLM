@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::feature::ChatTemplate;
 use crate::num_traits::FromNumber;
-use crate::operators::send_sync_ptr::SharedMut;
+use crate::operator::send_sync_ptr::SharedMut;
 use crate::runtime::scheduler::Scheduler;
 use crate::runtime::session::SlotSequence;
 use crate::runtime::session::{Phase, SessionMode, SlotManager, SlotState};

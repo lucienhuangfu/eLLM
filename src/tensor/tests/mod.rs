@@ -1,9 +1,9 @@
 pub(super) use crate::kernel::common::matmul_params::MatMulParams;
 pub(super) use crate::mem_mgr::allocator::AlignedBox;
 pub(super) use crate::mem_mgr::mem_pool::GlobalMemPool;
-pub(super) use crate::operators::linear::{MatMul, MatMulAdd};
-pub(super) use crate::operators::sparse_moe::routing::routing_from_dense;
-pub(super) use crate::operators::operator::Operator;
+pub(super) use crate::operator::linear::{MatMul, MatMulAdd};
+pub(super) use crate::operator::sparse_moe::routing::routing_from_dense;
+pub(super) use crate::operator::Operator;
 pub(super) use crate::runtime::SequenceSlice;
 pub(super) use crate::runtime::{Phase, SlotState};
 pub(super) use crate::tensor::GlobalOperatorQueue;

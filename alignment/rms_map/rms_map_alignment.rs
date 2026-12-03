@@ -1,6 +1,6 @@
 #![feature(f16)]
 
-use ellm::operators::transform::RMS;
+use ellm::operator::transform::RMS;
 use std::io::Read;
 use std::path::Path;
 

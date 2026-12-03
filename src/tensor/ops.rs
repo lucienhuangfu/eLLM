@@ -2,12 +2,12 @@ use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 
 use crate::mem_mgr::mem_pool::GlobalMemPool;
 use crate::num_traits::{Exp, FromNumber, NegInfinity, Sigmoid, Sqrt};
-use crate::operators::movement::{HeadLookup, LiftVector};
-use crate::operators::operator::Operator;
-use crate::operators::routing::SampleTokens;
-use crate::operators::transform::{
+use crate::operator::movement::{HeadLookup, LiftVector};
+use crate::operator::routing::SampleTokens;
+use crate::operator::transform::{
     AddZipMap, LookupRMS, SigmoidMap, SigmoidMulZipMap, SiluMulZipMap, RMS,
 };
+use crate::operator::Operator;
 
 use super::{GlobalOperatorQueue, Tensor};
 

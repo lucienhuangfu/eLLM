@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::num_traits::{exp::Exp, neg_infinity::NegInfinity, sigmoid::Sigmoid, sqrt::Sqrt};
-use crate::operators::operator::Operator;
+use crate::operator::Operator;
 use crate::runtime::scheduler::{ScheduleTask, Scheduler};
 
 use super::sync::{AdaptiveWait, SpinBarrier};
@@ -151,7 +151,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::operators::send_sync_ptr::SharedMut;
+    use crate::operator::send_sync_ptr::SharedMut;
     use crate::runtime::session::{Phase, SlotState};
 
     fn decode_state(next_sequence_index: usize) -> SlotState {

@@ -5,7 +5,7 @@ use tiktoken_rs::CoreBPE;
 use crate::feature::{load_tiktoken, ChatTemplate};
 use crate::mem_mgr::allocator::AlignedBox;
 use crate::num_traits::FromNumber;
-use crate::operators::send_sync_ptr::SharedMut;
+use crate::operator::send_sync_ptr::SharedMut;
 
 pub struct SlotSequence<T> {
     pub sequences: *mut usize,

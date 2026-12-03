@@ -5,7 +5,7 @@ use ellm::config::GenerationConfig;
 use ellm::feature::AutoTokenizer;
 use ellm::mem_mgr::allocator::AlignedBox;
 use ellm::mem_mgr::mem_pool::GlobalMemPool;
-use ellm::operators::operator::Operator;
+use ellm::operator::Operator;
 use ellm::runtime::loader::SafeTensorsLoader;
 use ellm::runtime::Phase;
 use ellm::runtime::SequenceSlice;

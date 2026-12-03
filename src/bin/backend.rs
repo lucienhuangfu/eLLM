@@ -4,7 +4,7 @@ use ellm::config::{GenerationConfig, TextConfig};
 use ellm::mem_mgr::allocator::AlignedBox;
 use ellm::mem_mgr::mem_pool::GlobalMemPool;
 use ellm::modality::TextModel;
-use ellm::operators::send_sync_ptr::SharedMut;
+use ellm::operator::send_sync_ptr::SharedMut;
 use ellm::runtime::{
     ExecutorPool, Phase, SafeTensorsLoader, ScheduleTask, Scheduler, SessionMode, SlotManager,
     SlotSequence, SlotState,

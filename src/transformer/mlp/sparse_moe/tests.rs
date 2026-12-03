@@ -1,6 +1,6 @@
 use crate::config::TextConfig;
 use crate::mem_mgr::mem_pool::GlobalMemPool;
-use crate::operators::operator::Operator;
+use crate::operator::Operator;
 use crate::runtime::SequenceSlice;
 use crate::tensor::{GlobalOperatorQueue, Tensor};
 use std::collections::HashMap;

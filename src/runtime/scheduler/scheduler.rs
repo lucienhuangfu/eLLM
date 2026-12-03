@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::task::{ScheduleTask, SequenceSlice};
-use crate::operators::send_sync_ptr::SharedMut;
+use crate::operator::send_sync_ptr::SharedMut;
 use crate::runtime::session::{Phase, SlotState};
 
 pub struct Scheduler {
