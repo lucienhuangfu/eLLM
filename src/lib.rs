@@ -10,6 +10,7 @@ pub mod dspark;
 pub mod feature;
 pub mod kernel;
 pub mod mem_mgr;
+pub mod modality;
 pub mod num_traits;
 pub mod operators;
 pub mod runtime;

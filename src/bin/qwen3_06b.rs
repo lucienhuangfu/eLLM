@@ -4,6 +4,7 @@ use ellm::config::GenerationConfig;
 use ellm::feature::{AutoConfig, AutoTokenizer};
 use ellm::mem_mgr::allocator::AlignedBox;
 use ellm::mem_mgr::mem_pool::GlobalMemPool;
+use ellm::modality::TextModel;
 use ellm::operators::send_sync_ptr::SharedMut;
 use ellm::runtime::loader::SafeTensorsLoader;
 use ellm::runtime::{
@@ -11,7 +12,6 @@ use ellm::runtime::{
 };
 use ellm::tensor::GlobalOperatorQueue;
 use ellm::transformer::rope::RotaryEmbedding;
-use ellm::transformer::TextModel;
 use std::env;
 use std::sync::Arc;
 use std::time::Duration;

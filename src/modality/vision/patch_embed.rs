@@ -169,8 +169,8 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::modality::vision::plan::plan_batch;
     use crate::transformer::tensor_name::VISUAL_SCOPE;
-    use crate::transformer::vision::plan::plan_batch;
     use std::collections::HashMap;
     use std::f16;
 

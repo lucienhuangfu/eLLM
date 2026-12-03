@@ -1,8 +1,8 @@
 use std::ops::{AddAssign, Neg, Sub};
 use std::rc::Rc;
 
-use super::decoder_layer::{zero_centered_norm, DecoderLayer};
-use super::tensor_name::{
+use crate::transformer::decoder_layer::{zero_centered_norm, DecoderLayer};
+use crate::transformer::tensor_name::{
     lm_head_name, norm_weight_name, position_embedding_name, token_embedding_name, MODEL_SCOPE,
 };
 use crate::config::TextConfig;
@@ -15,7 +15,7 @@ use crate::mem_mgr::mem_pool::GlobalMemPool;
 use crate::tensor::{GlobalOperatorQueue, Tensor};
 
 #[cfg(test)]
-use super::rope::RotaryEmbedding;
+use crate::transformer::rope::RotaryEmbedding;
 
 /// Family-agnostic text backbone runtime: token/position embedding + a stack of
 /// `DecoderLayer` + final norm + lm_head/topk. Migrated verbatim from the former
