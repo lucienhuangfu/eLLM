@@ -3,6 +3,8 @@
 
 mod patch_embed;
 mod plan;
+mod rotary;
 
 pub use patch_embed::PatchEmbed;
 pub use plan::{plan_batch, VisionPlan};
+pub use rotary::VisionRotary;
