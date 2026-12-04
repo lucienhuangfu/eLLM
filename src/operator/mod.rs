@@ -2,7 +2,7 @@ pub mod assign;
 pub mod attention;
 pub mod dispatch;
 pub mod fake_echo;
-pub mod image;
+pub mod image_preprocess;
 pub mod rms;
 pub mod send_sync_ptr;
 pub use dispatch::Operator;

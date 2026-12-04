@@ -25,7 +25,7 @@ use crate::config::VisionConfig;
 use crate::feature::kernel::{build_taps, flatten_taps, plan_batch as feature_plan_batch};
 use crate::feature::{FeatureMeta, OwnedRgbImage, PreprocessConfig, RgbImage};
 use crate::mem_mgr::mem_pool::GlobalMemPool;
-use crate::operator::image::{ImagePreprocess, ImagePreprocessParams};
+use crate::operator::image_preprocess::{ImagePreprocess, ImagePreprocessParams};
 use crate::operator::Operator;
 use crate::tensor::{GlobalOperatorQueue, Tensor};
 

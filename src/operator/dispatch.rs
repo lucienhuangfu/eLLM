@@ -1,7 +1,7 @@
 use crate::num_traits::NegInfinity;
 use crate::num_traits::{Exp, FromNumber, Sigmoid, Sqrt};
 use crate::operator::fake_echo::FakeEcho;
-use crate::operator::image::ImagePreprocess;
+use crate::operator::image_preprocess::ImagePreprocess;
 use crate::runtime::SequenceSlice;
 use crate::runtime::SlotState;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};

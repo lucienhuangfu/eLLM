@@ -10,7 +10,7 @@
 //! - 逐输出行可分离双三次：每个输出行只物化其 4 个 y-tap 源行的水平
 //!   插值（`4*P` scratch，与源图尺寸无关），无全图中间 f32；系数表每图
 //!   预计算一次，全图共享查表。行核 `fill_row` 零分配，供 CPU 路径与
-//!   `operator::image::ImagePreprocess` 算子共享。
+//!   `operator::image_preprocess::ImagePreprocess` 算子共享。
 //! - 仿射后置：双三次线性且 Keys 核权重和为 1，rescale/normalize 与之可交换，
 //!   每个输出元素只做一次 `a[c]*x + b[c]`。
 //! - t=2 等值帧块复制：单图为视频兼容复制出的两帧逐位相同
